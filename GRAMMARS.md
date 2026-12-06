@@ -19,11 +19,42 @@ The grammar specification is presented using Extended Backus-Naur Form (EBNF) an
 #### **Program Structure**
 
 ```ebnf
-Program             ::= { FunctionDeclaration | VariableDeclaration | Statement }                     
+Program             ::= { FunctionDeclaration | TestDeclaration | VariableDeclaration | Statement }
 ```
 
-- A HorizonLang program consists of zero or more declarations.
-- Declarations can be function declarations, variable declarations, or statements.
+- A HorizonLang source file consists of zero or more top-level declarations or statements.
+
+---
+
+#### **Test Declarations**
+
+```ebnf
+TestDeclaration     ::= 'test' STRING_LITERAL '{' Block '}'
+
+AssertionStatement  ::= 'assertEqual' '(' Expression ',' Expression ')' ';'
+                      | 'assertTrue'  '(' Expression ')' ';'
+                      | 'assertFalse' '(' Expression ')' ';'
+```
+
+`test` is contextual. The parser recognizes a test declaration at the top level when
+`test` is followed by a string literal. Ordinary declarations and expressions can
+still use `test` as an identifier.
+
+**Semantic constraints**
+
+- Test mode accepts a single file containing only top-level helper functions and test
+  declarations. Nested test declarations are invalid. Function declarations and
+  `return` statements are invalid inside test bodies, including within nested blocks.
+- Each test has an independent local scope. Test bodies can call top-level helpers,
+  including helpers declared later in the file.
+- Assertion statements use the normal function-call syntax. Within a test body,
+  the three assertion names are recognized as built-ins when called as direct
+  statements, including in nested control-flow blocks. Calls to these built-ins
+  cannot be used as expressions that produce a value.
+- `assertEqual` takes exactly two operands of the same type (`int`, `string`, or
+  `bool`). Its first operand is the actual value, and its second is the expected
+  value. `assertTrue` and `assertFalse` each take exactly one `bool`.
+- Outside test bodies, calls using assertion names retain ordinary function resolution.
 
 ---
 
