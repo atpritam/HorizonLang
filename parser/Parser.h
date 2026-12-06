@@ -38,12 +38,15 @@ private:
     bool checkNext(TokenType type) const;
 
     void synchronize();
+    void reportError(const ParseError& error);
     bool isType();
 
     // Parsing methods
     StmtPtr declaration();
     StmtPtr varDeclaration();
     StmtPtr functionDeclaration();
+    bool startsTestDeclaration() const;
+    StmtPtr testDeclaration(std::size_t ordinal);
     StmtPtr statement();
 
     StmtPtr expressionStatement();

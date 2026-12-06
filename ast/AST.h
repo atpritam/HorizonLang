@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <vector>
 #include <string>
 #include <memory>
@@ -108,9 +109,12 @@ public:
 
 class FunctionCall : public Expression {
 public:
+    enum class AssertionKind { None, Equal, True, False };
+
     ExprPtr callee;
     std::vector<ExprPtr> arguments;
     bool isBuiltIn;
+    AssertionKind assertionKind = AssertionKind::None;
 
     FunctionCall(ExprPtr c, std::vector<ExprPtr> args, bool builtIn = false)
         : callee(std::move(c)), arguments(std::move(args)), isBuiltIn(builtIn) {}
@@ -215,6 +219,20 @@ public:
 
     explicit Return(ExprPtr v)
         : value(std::move(v)) {}
+};
+
+class TestDecl : public Statement {
+public:
+    std::string displayName;
+    std::vector<StmtPtr> body;
+    std::size_t ordinal;
+
+    TestDecl(std::string name, std::vector<StmtPtr> statements, std::size_t index,
+             int sourceLine, int sourceColumn)
+        : displayName(std::move(name)), body(std::move(statements)), ordinal(index) {
+        line = sourceLine;
+        column = sourceColumn;
+    }
 };
 
 class TryCatch : public Statement {
