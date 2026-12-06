@@ -473,6 +473,7 @@ TypePtr SemanticAnalyzer::checkFunctionCall(const std::shared_ptr<FunctionCall>&
         if (identifier->name == "input") {
             if (funcCall->arguments.size() != 1) {
                 addError("Input function expects exactly one argument.");
+                return std::make_shared<Type>(Type::Kind::STRING);
             }
             TypePtr argType = checkExpression(funcCall->arguments[0]);
             if (argType->kind != Type::Kind::STRING) {
