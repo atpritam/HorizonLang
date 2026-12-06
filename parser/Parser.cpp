@@ -8,17 +8,17 @@ Parser::Parser(std::vector<Token> tokens) : tokens(std::move(tokens)) {}
 
 std::shared_ptr<Program> Parser::parse() {
     std::vector<StmtPtr> statements;
+    std::size_t testOrdinal = 0;
 
     while (!isAtEnd()) {
         try {
-            statements.push_back(declaration());
+            if (startsTestDeclaration()) {
+                statements.push_back(testDeclaration(++testOrdinal));
+            } else {
+                statements.push_back(declaration());
+            }
         } catch (const ParseError& error) {
-            hadError = true;
-            errorCount++;
-            std::stringstream ss;
-            ss << "Parse error at line " << error.token.line << ", column "
-               << error.token.column << ": " << error.what();
-            errorMessages.push_back(ss.str());
+            reportError(error);
             synchronize();
         }
     }
@@ -30,11 +30,21 @@ std::shared_ptr<Program> Parser::parse() {
     return std::make_shared<Program>(std::move(statements));
 }
 
+void Parser::reportError(const ParseError& error) {
+    hadError = true;
+    errorCount++;
+    std::stringstream message;
+    message << "Parse error at line " << error.token.line << ", column "
+            << error.token.column << ": " << error.what();
+    errorMessages.push_back(message.str());
+}
+
 void Parser::synchronize() {
+    if (isAtEnd() || startsTestDeclaration()) return;
     advance();
 
     while (!isAtEnd()) {
-        if (previous().type == TokenType::SEMICOLON) return;
+        if (previous().type == TokenType::SEMICOLON || startsTestDeclaration()) return;
 
         switch (peek().type) {
             case TokenType::FX:
@@ -51,6 +61,24 @@ void Parser::synchronize() {
                 advance();
         }
     }
+}
+
+bool Parser::startsTestDeclaration() const {
+    return check(TokenType::IDENTIFIER) && peek().lexeme == "test" &&
+           (checkNext(TokenType::STRING_LITERAL) || checkNext(TokenType::LBRACE));
+}
+
+StmtPtr Parser::testDeclaration(std::size_t ordinal) {
+    const Token start = advance();
+    if (!match(TokenType::STRING_LITERAL)) {
+        throw ParseError("Expect a quoted test name after 'test'.", peek());
+    }
+    const auto name = previous().lexeme;
+    if (!match(TokenType::LBRACE)) {
+        throw ParseError("Expect '{' before test body.", peek());
+    }
+    return std::make_shared<TestDecl>(name.substr(1, name.size() - 2), block(),
+                                      ordinal, start.line, start.column);
 }
 
 StmtPtr Parser::declaration() {
@@ -329,28 +357,20 @@ std::vector<StmtPtr> Parser::block() {
 
     while (!check(TokenType::RBRACE) && !isAtEnd()) {
         try {
-            statements.push_back(declaration());
+            if (startsTestDeclaration()) {
+                reportError(ParseError("Test declarations are only allowed at the top level.", peek()));
+                testDeclaration(0);
+            } else {
+                statements.push_back(declaration());
+            }
         } catch (const ParseError& error) {
-            hadError = true;
-            errorCount++;
-            std::stringstream ss;
-            ss << "Parse error at line " << error.token.line << ", column "
-               << error.token.column << ": " << error.what();
-            errorMessages.push_back(ss.str());
+            reportError(error);
             synchronize();
         }
     }
 
-    try {
-        consume(TokenType::RBRACE, "Expect '}' after block.");
-    } catch (const ParseError& error) {
-        hadError = true;
-        errorCount++;
-        std::stringstream ss;
-        ss << "Parse error at line " << error.token.line << ", column "
-           << error.token.column << ": " << error.what();
-        errorMessages.push_back(ss.str());
-        synchronize();
+    if (!match(TokenType::RBRACE)) {
+        reportError(ParseError("Expect '}' after block.", peek()));
     }
     return statements;
 }

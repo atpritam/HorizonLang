@@ -17,7 +17,7 @@ public:
 
 private:
     std::vector<std::string> errors;
-    std::unordered_map<std::string, TypePtr> constTable;
+    std::vector<std::unordered_set<std::string>> constScopeStack;
     std::vector<std::unordered_map<std::string, TypePtr>> symbolTableStack;
     std::vector<std::unordered_map<std::string, bool>> variableInitializedStack;
     std::optional<TypePtr> currentFunctionReturnType;
@@ -26,10 +26,13 @@ private:
     std::unordered_map<std::string, TypePtr> functionReturnTypes;
 
     bool hasReturnStatement = false;
+    bool inTest = false;
 
     void addError(const std::string& message);
     void checkStatement(const std::shared_ptr<Statement>& stmt);
-    TypePtr checkExpression(const std::shared_ptr<Expression>& expr);
+    TypePtr checkExpression(const std::shared_ptr<Expression>& expr, bool statementRoot = false);
+    void checkTest(const std::shared_ptr<TestDecl>& test);
+    void checkAssertion(const std::shared_ptr<FunctionCall>& call, const std::string& name);
     void checkVarDeclaration(const std::shared_ptr<VarDecl>& varDecl);
 
     void checkAssignment(const std::shared_ptr<Assignment>& assignment);
@@ -54,4 +57,5 @@ private:
     bool isVariableInitialized(const std::string& name) const;
     TypePtr lookupVariable(const std::string& name);
     bool isVariableDeclared(const std::string& name) const;
+    bool isVariableConst(const std::string& name) const;
 };

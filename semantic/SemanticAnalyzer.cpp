@@ -1,6 +1,15 @@
 #include "SemanticAnalyzer.h"
 #include <unordered_set>
 
+namespace {
+FunctionCall::AssertionKind assertionKindFor(const std::string& name) {
+    if (name == "assertEqual") return FunctionCall::AssertionKind::Equal;
+    if (name == "assertTrue") return FunctionCall::AssertionKind::True;
+    if (name == "assertFalse") return FunctionCall::AssertionKind::False;
+    return FunctionCall::AssertionKind::None;
+}
+}
+
 bool SemanticAnalyzer::analyze(const std::shared_ptr<Program>& program) {
     enterScope(); // Start the global scope
     loopDepth = 0;
@@ -16,13 +25,52 @@ bool SemanticAnalyzer::analyze(const std::shared_ptr<Program>& program) {
         }
     }
 
-    // Second pass: Analyze each statement
+    // Keep the existing analysis order for ordinary statements.
+    std::vector<std::shared_ptr<TestDecl>> tests;
     for (const auto& stmt : program->statements) {
-        checkStatement(stmt);
+        if (auto test = std::dynamic_pointer_cast<TestDecl>(stmt)) {
+            tests.push_back(test);
+        } else {
+            checkStatement(stmt);
+        }
+    }
+    for (const auto& test : tests) {
+        checkTest(test);
     }
 
     exitScope();
     return errors.empty();
+}
+
+void SemanticAnalyzer::checkTest(const std::shared_ptr<TestDecl>& test) {
+    inTest = true;
+    enterScope();
+    for (const auto& stmt : test->body) {
+        checkStatement(stmt);
+    }
+    exitScope();
+    inTest = false;
+}
+
+void SemanticAnalyzer::checkAssertion(const std::shared_ptr<FunctionCall>& call, const std::string& name) {
+    const bool isEquality = call->assertionKind == FunctionCall::AssertionKind::Equal;
+    const std::size_t arity = isEquality ? 2 : 1;
+    if (call->arguments.size() != arity) {
+        addError(name + (isEquality ? " expects exactly two arguments." : " expects exactly one argument."));
+        return;
+    }
+
+    const auto actual = checkExpression(call->arguments[0]);
+    if (isEquality) {
+        const auto expected = checkExpression(call->arguments[1]);
+        if (!actual || !expected || actual->kind != expected->kind ||
+            (actual->kind != Type::Kind::INT && actual->kind != Type::Kind::STRING &&
+             actual->kind != Type::Kind::BOOL)) {
+            addError(name + " requires two operands of the same type (int, string or bool).");
+        }
+    } else if (!actual || actual->kind != Type::Kind::BOOL) {
+        addError(name + " requires a bool argument.");
+    }
 }
 
 const std::vector<std::string>& SemanticAnalyzer::getErrors() const {
@@ -98,12 +146,16 @@ void SemanticAnalyzer::checkStatement(const std::shared_ptr<Statement>& stmt) {
     } else if (auto varDecl = std::dynamic_pointer_cast<VarDecl>(stmt)) {
         checkVarDeclaration(varDecl);
     } else if (auto func = std::dynamic_pointer_cast<Function>(stmt)) {
-        checkFunction(func);
+        if (inTest) {
+            addError("Function declarations inside test bodies are not supported.");
+        } else {
+            checkFunction(func);
+        }
     } else if (auto exprStmt = std::dynamic_pointer_cast<ExpressionStatement>(stmt)) {
         if (auto assign = std::dynamic_pointer_cast<Assignment>(exprStmt->expression)) {
             checkAssignment(assign);
         } else {
-            checkExpression(exprStmt->expression);
+            checkExpression(exprStmt->expression, true);
         }
     } else if (auto ifStmt = std::dynamic_pointer_cast<If>(stmt)) {
         checkIfStatement(ifStmt);
@@ -137,7 +189,7 @@ void SemanticAnalyzer::checkStatement(const std::shared_ptr<Statement>& stmt) {
     }
 }
 
-TypePtr SemanticAnalyzer::checkExpression(const std::shared_ptr<Expression>& expr) {
+TypePtr SemanticAnalyzer::checkExpression(const std::shared_ptr<Expression>& expr, bool statementRoot) {
     if (!expr) {
         addError("Null expression encountered");
         return std::make_shared<Type>(Type::Kind::VOID);
@@ -172,7 +224,8 @@ TypePtr SemanticAnalyzer::checkExpression(const std::shared_ptr<Expression>& exp
                     elementType = elemType;
                 } else if (!areTypesCompatible(elementType, elemType)) {
                     mixedTypes = true;
-                    break;
+                    // Test bodies still need to reject assertions in later elements.
+                    if (!inTest) break;
                 }
             }
             if (mixedTypes) {
@@ -211,6 +264,21 @@ TypePtr SemanticAnalyzer::checkExpression(const std::shared_ptr<Expression>& exp
         return resultType;
     }
     else if (auto funcCall = std::dynamic_pointer_cast<FunctionCall>(expr)) {
+        if (inTest) {
+            if (auto callee = std::dynamic_pointer_cast<Identifier>(funcCall->callee)) {
+                const auto kind = assertionKindFor(callee->name);
+                if (kind != FunctionCall::AssertionKind::None) {
+                    funcCall->type = std::make_shared<Type>(Type::Kind::VOID);
+                    if (statementRoot) {
+                        funcCall->assertionKind = kind;
+                        checkAssertion(funcCall, callee->name);
+                    } else {
+                        addError(callee->name + " can only be used as a statement inside a test.");
+                    }
+                    return funcCall->type;
+                }
+            }
+        }
         TypePtr returnType = checkFunctionCall(funcCall);
         funcCall->type = returnType; // Assign type to function call
         return returnType;
@@ -268,7 +336,7 @@ void SemanticAnalyzer::checkVarDeclaration(const std::shared_ptr<VarDecl>& varDe
     currentInitializedScope()[varDecl->name] = varDecl->initializer != nullptr;
 
     if (varDecl->isConst) {
-        constTable[varDecl->name] = varDecl->type;
+        constScopeStack.back().insert(varDecl->name);
     }
 
     if (varDecl->initializer) {
@@ -284,7 +352,7 @@ void SemanticAnalyzer::checkVarDeclaration(const std::shared_ptr<VarDecl>& varDe
 void SemanticAnalyzer::checkAssignment(const std::shared_ptr<Assignment>& assignment) {
     if (auto identifier = std::dynamic_pointer_cast<Identifier>(assignment->target)) {
         // Check if target is a constant
-        if (constTable.find(identifier->name) != constTable.end()) {
+        if (isVariableConst(identifier->name)) {
             addError("Cannot reassign to constant variable: " + identifier->name);
             return;
         }
@@ -363,6 +431,10 @@ void SemanticAnalyzer::checkFunction(const std::shared_ptr<Function>& function) 
 
 
 void SemanticAnalyzer::checkReturnStatement(const std::shared_ptr<Return>& returnStmt) {
+    if (inTest) {
+        addError("Return statements are not allowed inside test bodies.");
+        return;
+    }
     if (currentFunctionName.empty()) {
         addError("Return statement outside of function");
         return;
@@ -941,21 +1013,28 @@ bool SemanticAnalyzer::isNumericType(const TypePtr& type) {
 void SemanticAnalyzer::enterScope() {
     symbolTableStack.emplace_back();
     variableInitializedStack.emplace_back();
+    constScopeStack.emplace_back();
 }
 
 void SemanticAnalyzer::exitScope() {
-    if (!symbolTableStack.empty()) {
-        symbolTableStack.pop_back();
+    symbolTableStack.pop_back();
+    variableInitializedStack.pop_back();
+    constScopeStack.pop_back();
+}
+
+bool SemanticAnalyzer::isVariableConst(const std::string& name) const {
+    for (std::size_t i = symbolTableStack.size(); i > 0; --i) {
+        if (symbolTableStack[i - 1].contains(name)) {
+            return constScopeStack[i - 1].contains(name);
+        }
     }
-    if (!variableInitializedStack.empty()) {
-        variableInitializedStack.pop_back();
-    }
+    return false;
 }
 
 std::unordered_map<std::string, TypePtr>& SemanticAnalyzer::currentScope() {
     if (symbolTableStack.empty()) {
         addError("Internal error: No active scope");
-        symbolTableStack.emplace_back();
+        enterScope();
     }
     return symbolTableStack.back();
 }
@@ -963,7 +1042,7 @@ std::unordered_map<std::string, TypePtr>& SemanticAnalyzer::currentScope() {
 std::unordered_map<std::string, bool>& SemanticAnalyzer::currentInitializedScope() {
     if (variableInitializedStack.empty()) {
         addError("Internal error: No active initialized scope");
-        variableInitializedStack.emplace_back();
+        enterScope();
     }
     return variableInitializedStack.back();
 }
