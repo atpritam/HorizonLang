@@ -311,6 +311,280 @@ class HorizonTestCLI(unittest.TestCase):
                     self.assertIn(message, result.stderr)
                     self.assertEqual(result.stdout, "")
 
+    def test_initialization_and_constant_mutations_are_rejected(self):
+        cases = [
+            ("int n = n; assertEqual(n, n);", "used before initialization"),
+            ("int n; assertEqual(n, 0);", "used before initialization"),
+            ("int n; n = n + 1;", "used before initialization"),
+            ("int n; if (false) { n = 1; } assertEqual(n, 1);", "used before initialization"),
+            ("const list<int> items = [1]; items[0] = 2;", "Cannot mutate constant collection: items"),
+            ("const list<list<int>> items = [[1]]; items[0][0] = 2;", "Cannot mutate constant collection: items"),
+            ("const list<list<int>> items = [[1]]; items[0].append(2);", "Cannot mutate constant collection: items"),
+        ]
+        for member in ("append(2)", "prepend(2)", "remove(0)", "empty()"):
+            cases.append((f"const list<int> items = [1]; items.{member};", "Cannot mutate constant collection: items"))
+        for body, diagnostic in cases:
+            path = self.source(f'test "invalid" {{ {body} }}')
+            for target in TARGETS:
+                with self.subTest(body=body, target=target):
+                    result = self.run_suite(path, target, 2)
+                    self.assertIn(diagnostic, result.stderr)
+                    self.assertEqual(result.stdout, "")
+
+    def test_constant_collections_do_not_leak_mutable_aliases(self):
+        path = self.source("""
+            fx mutate(list<int> values) { values[0] = 9; }
+            test "constant snapshot" {
+                list<list<int>> source = [[1]];
+                const list<list<int>> items = source;
+                source[0][0] = 2;
+                list<int> copy = items[0];
+                copy[0] = 3;
+                mutate(items[0]);
+                assertEqual(items[0][0], 1);
+            }
+        """)
+        self.compare_reports(path, 0, [
+            "PASS #1 'constant snapshot' (line 2, column 1)",
+            "Total: 1, Passed: 1, Failed: 0",
+        ])
+
+    def test_loop_and_catch_cannot_shadow_outer_bindings(self):
+        for body, diagnostic in (
+            ("const int i = 7; for (i, 0, 1) { i = 2; } assertEqual(i, 7);",
+             "Loop iterator 'i' shadows an existing binding"),
+            ("const int e = 7; try { assertEqual(1 / 0, 0); } catch (e) {} assertEqual(e, 7);",
+             "Catch variable 'e' shadows an existing binding"),
+            ("for (i, i, 1) {}", "Undefined variable: i"),
+        ):
+            path = self.source(f'test "scope" {{ {body} }}')
+            for target in TARGETS:
+                with self.subTest(body=body, target=target):
+                    result = self.run_suite(path, target, 2)
+                    self.assertIn(diagnostic, result.stderr)
+                    self.assertEqual(result.stdout, "")
+
+    def test_helpers_return_from_conditional_branches(self):
+        path = self.source("""
+            fx value(int n) {
+                if (n > 0) { return 1; }
+                elseif (n == 0) { return 0; }
+                else { return -1; }
+            }
+            test "branches" {
+                assertEqual(value(2), 1);
+                assertEqual(value(0), 0);
+                assertEqual(value(-2), -1);
+            }
+        """)
+        self.compare_reports(path, 0, [
+            "PASS #1 'branches' (line 6, column 1)",
+            "Total: 1, Passed: 1, Failed: 0",
+        ])
+
+    def test_value_helpers_must_return_on_every_path(self):
+        cases = [
+            ("if (condition) { return 1; }", "can reach its end without returning a value"),
+            ("while (condition) { return 1; }", "can reach its end without returning a value"),
+            ("if (condition) { return 1; } else { return; }", "Return type mismatch"),
+        ]
+        for body, diagnostic in cases:
+            path = self.source(f'fx partial(bool condition) {{ {body} }} test "partial" {{ assertEqual(partial(false), 1); }}')
+            for target in TARGETS:
+                with self.subTest(body=body, target=target):
+                    result = self.run_suite(path, target, 2)
+                    self.assertIn(diagnostic, result.stderr)
+                    self.assertEqual(result.stdout, "")
+
+    def test_helper_results_have_concrete_value_types(self):
+        cases = [
+            ('fx noValue() {} test "void" { assertTrue(noValue() == noValue()); }',
+             "Comparison operators require values"),
+            ('fx unknown() { return []; } test "list" { assertEqual(unknown().length(), 0); }',
+             "returns a list with an unknown element type"),
+            ('fx mixed() { list<int> items = [1, "text", 1 + 1]; } test "mixed" { mixed(); }',
+             "List literals in test mode must have compatible element types"),
+        ]
+        for source, diagnostic in cases:
+            path = self.source(source)
+            for target in TARGETS:
+                with self.subTest(source=source, target=target):
+                    result = self.run_suite(path, target, 2)
+                    self.assertIn(diagnostic, result.stderr)
+                    self.assertEqual(result.stdout, "")
+
+    def test_arithmetic_and_index_errors_are_recoverable(self):
+        path = self.source("""
+            test "modulo by zero" { assertEqual(1 % 0, 0); }
+            test "integer division by zero" { assertEqual(1 / 0, 0); }
+            test "division overflow" { assertEqual((-2147483647 - 1) / -1, 0); }
+            test "floating division by zero" { assertTrue(1.0 / 0.0 > 0.0); }
+            test "index read" { list<int> items = []; assertEqual(items[0], 0); }
+            test "index write" { list<int> items = [1]; items[4] = 2; }
+            test "remove index" { list<int> items = [1]; items.remove(4); }
+            test "can catch arithmetic" { try { assertEqual(1 % 0, 0); } catch (e) { assertTrue(true); } }
+            test "still runs" { assertTrue(true); }
+        """)
+        for target in TARGETS:
+            with self.subTest(target=target):
+                result = self.run_suite(path, target, 1)
+                self.assertEqual(result.stderr, "")
+                lines = result.stdout.splitlines()
+                self.assertEqual(len(lines), 10, result.stdout)
+                for ordinal in range(1, 8):
+                    self.assertTrue(lines[ordinal - 1].startswith(f"FAIL #{ordinal} "), result.stdout)
+                self.assertEqual(lines[7:], [
+                    "PASS #8 'can catch arithmetic' (line 8, column 1)",
+                    "PASS #9 'still runs' (line 9, column 1)",
+                    "Total: 9, Passed: 2, Failed: 7",
+                ])
+
+    def test_empty_replacement_pattern_is_recoverable(self):
+        path = self.source("""
+            test "empty pattern" { string text = "ab"; assertEqual(text.sub("", ""), "ab"); }
+            test "later" {}
+        """)
+        for target in TARGETS:
+            with self.subTest(target=target):
+                result = self.run_suite(path, target, 1)
+                self.assertEqual(result.stderr, "")
+                lines = result.stdout.splitlines()
+                self.assertEqual(len(lines), 3, result.stdout)
+                self.assertTrue(lines[0].startswith("FAIL #1 'empty pattern' (line 1, column 1): "))
+                self.assertIn("Empty replacement pattern in test mode", lines[0])
+                self.assertEqual(lines[1:], [
+                    "PASS #2 'later' (line 2, column 1)",
+                    "Total: 2, Passed: 1, Failed: 1",
+                ])
+
+    def test_portable_division_and_indexing_in_test_mode(self):
+        path = self.source("""
+            test "portable operations" {
+                list<int> items = [1, 2];
+                items[-1] = 3;
+                assertEqual(items[-1], 3);
+                assertTrue(5.0 / 2.0 > 2.0);
+                assertEqual(-4 / 2, -2);
+                assertEqual(-4 % 2, 0);
+                assertEqual(-3 / -2, 1);
+                assertEqual(-3 % -2, -1);
+            }
+            test "ambiguous division" { assertEqual(-3 / 2, -1); }
+            test "ambiguous remainder" { assertEqual(-3 % 2, -1); }
+            test "later" {}
+        """)
+        for target in TARGETS:
+            with self.subTest(target=target):
+                result = self.run_suite(path, target, 1)
+                lines = result.stdout.splitlines()
+                self.assertEqual(result.stderr, "")
+                self.assertEqual(len(lines), 5, result.stdout)
+                self.assertEqual(lines[0], "PASS #1 'portable operations' (line 1, column 1)")
+                for ordinal in (2, 3):
+                    self.assertTrue(lines[ordinal - 1].startswith(f"FAIL #{ordinal} "), result.stdout)
+                    self.assertIn("mixed signs and a nonzero remainder", lines[ordinal - 1])
+                self.assertEqual(lines[3:], [
+                    "PASS #4 'later' (line 13, column 1)",
+                    "Total: 4, Passed: 2, Failed: 2",
+                ])
+
+    def test_integer_overflow_does_not_turn_into_a_pass(self):
+        expressions = (
+            "2147483647 + 1", "(-2147483647 - 1) - 1", "2147483647 * 2",
+            "-(-2147483647 - 1)", "Math.abs(-2147483647 - 1)", "INT(2147483648.0)", "n.fact()",
+        )
+        cases = [f'test "overflow" {{ int n = 13; int value = {expression}; assertEqual(value, value); }}'
+                 for expression in expressions]
+        path = self.source("\n".join([*cases, 'test "later" {}']))
+        for target in TARGETS:
+            with self.subTest(target=target):
+                result = self.run_suite(path, target, 1)
+                self.assertEqual(result.stderr, "")
+                lines = result.stdout.splitlines()
+                self.assertEqual(len(lines), 9, result.stdout)
+                for ordinal in range(1, 8):
+                    self.assertTrue(lines[ordinal - 1].startswith(f"FAIL #{ordinal} "), result.stdout)
+                self.assertEqual(lines[7:], [
+                    "PASS #8 'later' (line 8, column 1)",
+                    "Total: 8, Passed: 1, Failed: 7",
+                ])
+
+    def test_loop_bounds_evaluate_once_and_iteration_does_not_overflow(self):
+        path = self.source("""
+            fx start() { print("start"); return 2147483646; }
+            fx finish() { print("finish"); return 2147483647; }
+            test "range" {
+                int visits = 0;
+                for (i, start(), finish(), 2) {
+                    visits = visits + 1;
+                    assertEqual(visits, 1);
+                    assertEqual(i, 2147483646);
+                }
+                assertEqual(visits, 1);
+            }
+        """)
+        self.compare_reports(path, 0, [
+            "start", "finish", "PASS #1 'range' (line 3, column 1)",
+            "Total: 1, Passed: 1, Failed: 0",
+        ])
+
+    def test_target_intrinsics_survive_source_names(self):
+        path = self.source("""
+            fx len(string text) { return 99; }
+            fx std() { return 7; }
+            fx math() { return 5; }
+            fx range() { return 6; }
+            test "private intrinsics" {
+                string text = "abc";
+                assertEqual(text.length(), 3);
+                assertEqual(len(text), 99);
+                assertEqual(std(), 7);
+                assertEqual(math(), 5);
+                assertEqual(range(), 6);
+                assertTrue(Math.sqrt(4) == 2.0);
+                for (i, 0, 1) { assertEqual(i, 0); }
+            }
+        """)
+        self.compare_reports(path, 0, [
+            "PASS #1 'private intrinsics' (line 5, column 1)",
+            "Total: 1, Passed: 1, Failed: 0",
+        ])
+
+    def test_unicode_reports_ignore_incompatible_python_encoding(self):
+        for body, status in (("assertTrue(true);", 0), ("assertTrue(false);", 1)):
+            path = self.source(f'test "λ" {{ {body} }}')
+            for target in TARGETS:
+                with self.subTest(target=target, status=status):
+                    result = self.cli("--test", path, "--target", target, status=status,
+                                      env={**self.env, "PYTHONIOENCODING": "ascii"})
+                    self.assertEqual(result.stderr, "")
+                    self.assertIn("'λ' (line 1, column 1)", result.stdout)
+                    self.assertIn(f"Total: 1, Passed: {1 - status}, Failed: {status}", result.stdout)
+
+    @unittest.skipUnless(Path("/dev/full").exists(), "requires /dev/full")
+    def test_report_output_failure_is_an_infrastructure_error(self):
+        path = self.source('test "failed" { assertTrue(false); }')
+        for target in TARGETS:
+            with self.subTest(target=target), open("/dev/full", "wb") as output:
+                result = subprocess.run([self.compiler, "--test", path, "--target", target],
+                                        cwd=self.cwd, env=self.env, stdout=output, stderr=subprocess.PIPE,
+                                        text=True, timeout=30)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(list(self.artifacts.iterdir()), [])
+
+    def test_unexpected_python_exit_one_is_an_infrastructure_error(self):
+        path = self.source('test "never completed" {}')
+        binaries = self.root / "bin"
+        binaries.mkdir()
+        python = binaries / "python3"
+        python.write_text('#!/bin/sh\nfor arg do\n  if [ "$arg" = py_compile ]; then exit 0; fi\ndone\nexit 1\n',
+                          encoding="utf-8")
+        python.chmod(0o700)
+        result = self.cli("--test", path, "--target", "python", status=2,
+                          env={**self.env, "PATH": str(binaries)})
+        self.assertIn("did not complete (exit status 1)", result.stderr)
+        self.assertEqual(result.stdout, "")
+
     def test_cli_usage_and_ordinary_mode_rejection(self):
         source = self.source('test "never ignored" {}')
         help_result = self.cli("--help", status=0)
@@ -381,6 +655,27 @@ class HorizonTestCLI(unittest.TestCase):
                 with self.subTest(target=target, filename=filename):
                     result = self.cli(EXAMPLES / filename, "--target", target, stdin=stdin, status=0)
                     self.assertIn(output, result.stdout)
+
+    def test_ordinary_initialization_helpers_and_intrinsics(self):
+        path = self.source("""
+            fx len(string text) { return 99; }
+            fx safe_divide(int left, int right) { return left + right; }
+            fx useMainNames(int main, int hl_main) { return main + hl_main; }
+            fx choose(bool condition) {
+                if (condition) { return 7; } else { return 8; }
+            }
+            int value;
+            value = choose(true);
+            string text = "abc";
+            if (value == 7 and text.length() == 3 and len(text) == 99 and 5.0 / 2.0 == 2.5
+                and safe_divide(4, 2) == 6 and 4 / 2 == 2 and useMainNames(2, 3) == 5) {
+                print("ordinary helpers and intrinsics OK");
+            }
+        """)
+        for target in TARGETS:
+            with self.subTest(target=target):
+                result = self.cli(path, "--target", target, status=0)
+                self.assertIn("ordinary helpers and intrinsics OK", result.stdout)
 
     def test_ordinary_identifiers(self):
         path = self.source("""

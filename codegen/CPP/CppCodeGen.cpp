@@ -1,7 +1,9 @@
 #include "CppCodeGen.h"
 #include <charconv>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <limits>
 #include <string_view>
 
 namespace {
@@ -70,6 +72,9 @@ std::string CppCodeGen::generate(std::shared_ptr<Program> program, Mode generati
     mode = generationMode;
     codeStream.str("");
     codeStream.clear();
+    codeStream << std::setprecision(mode == Mode::Tests ? std::numeric_limits<double>::max_digits10 : 6);
+    if (mode == Mode::Tests) codeStream << std::showpoint;
+    else codeStream << std::noshowpoint;
     indentLevel = 1;
 
     // Include necessary headers
@@ -81,20 +86,28 @@ std::string CppCodeGen::generate(std::shared_ptr<Program> program, Mode generati
     codeStream << "#include <stdexcept>\n";
     codeStream << "#include <algorithm>\n";
     codeStream << "#include <tuple>\n";
+    codeStream << "#include <limits>\n";
     codeStream << "\n";
 
+    codeStream << R"CPP(namespace horizonλ {
+double divideFloat(double numerator, double denominator) {
+    if (denominator == 0.0) throw std::domain_error("Floating-point division by zero");
+    return numerator / denominator;
+}
+
+int divideInt(int numerator, int denominator) {
+    if (denominator == 0) throw std::domain_error("Division by zero");
+    if (numerator == std::numeric_limits<int>::min() && denominator == -1) {
+        throw std::overflow_error("Integer division overflow");
+    }
+    return numerator / denominator;
+}
+}
+)CPP";
     if (mode == Mode::Tests) {
         generateTests(program);
         return codeStream.str();
     }
-
-    // Safe divide function
-    codeStream << "int safe_divide(int numerator, int denominator) {\n";
-    codeStream << "    if (denominator == 0) {\n";
-    codeStream << "        throw std::runtime_error(\"Division by zero\");\n";
-    codeStream << "    }\n";
-    codeStream << "    return numerator / denominator;\n";
-    codeStream << "}\n\n";
 
     // Collect global variable declarations
     std::vector<std::shared_ptr<VarDecl>> globalVars;
@@ -116,7 +129,7 @@ std::string CppCodeGen::generate(std::shared_ptr<Program> program, Mode generati
             codeStream << "const ";
         }
         generateType(varDecl->type);
-        codeStream << " " << varDecl->name;
+        codeStream << " " << emittedName(varDecl->name);
 
         // Initialize const variables at declaration
         if (varDecl->isConst && varDecl->initializer) {
@@ -142,7 +155,7 @@ std::string CppCodeGen::generate(std::shared_ptr<Program> program, Mode generati
     for (const auto& varDecl : globalVars) {
         if (!varDecl->isConst && varDecl->initializer) {
             indent();
-            codeStream << varDecl->name << " = ";
+            codeStream << emittedName(varDecl->name) << " = ";
             generateExpression(varDecl->initializer);
             codeStream << ";\n";
         }
@@ -173,7 +186,7 @@ void CppCodeGen::generateTests(const std::shared_ptr<Program>& program) {
 
     // HorizonLang identifiers are ASCII. C++20 accepts lambda in identifiers.
     codeStream << R"CPP(#include <initializer_list>
-#include <limits>
+#include <cstdint>
 #include <string_view>
 #include <type_traits>
 
@@ -182,11 +195,45 @@ struct AssertionFailure {
     std::string message;
 };
 
-int divide(int numerator, int denominator) {
+static_assert(std::numeric_limits<int>::digits == 31, "HorizonTest requires a 32-bit int");
+
+int divideOrRemainder(int numerator, int denominator, bool remainder) {
     if (denominator == 0) {
-        throw std::runtime_error("Division by zero");
+        throw std::domain_error("Integer division or remainder by zero");
     }
-    return numerator / denominator;
+    if (numerator == std::numeric_limits<int>::min() && denominator == -1) {
+        throw std::overflow_error("Integer division or remainder overflow");
+    }
+    const int rest = numerator % denominator;
+    if (rest != 0 && (numerator < 0) != (denominator < 0)) {
+        throw std::domain_error("Integer division or remainder with mixed signs and a nonzero remainder");
+    }
+    return remainder ? rest : numerator / denominator;
+}
+
+std::size_t checkedIndex(std::size_t size, int index) {
+    if (index < 0) {
+        const auto distance = static_cast<std::size_t>(-static_cast<std::int64_t>(index));
+        if (distance <= size) return size - distance;
+    } else if (static_cast<std::size_t>(index) < size) {
+        return static_cast<std::size_t>(index);
+    }
+    throw std::out_of_range("List index out of range");
+}
+
+template <class List>
+decltype(auto) indexed(List&& list, int index) {
+    return list.at(checkedIndex(list.size(), index));
+}
+
+template <class List>
+void remove(List&& list, int index) {
+    list.erase(list.begin() + checkedIndex(list.size(), index));
+}
+
+template <class List, class Value>
+void prepend(List&& list, Value&& value) {
+    list.insert(list.begin(), value);
 }
 
 int checkedInt(double value) {
@@ -195,6 +242,15 @@ int checkedInt(double value) {
         throw std::range_error("Result is not representable as a HorizonLang int");
     }
     return static_cast<int>(value);
+}
+
+int factorial(int value) {
+    if (value < 0 || value > 12) {
+        throw std::domain_error("Integer factorial requires an operand between 0 and 12");
+    }
+    int result = 1;
+    for (int factor = 2; factor <= value; ++factor) result *= factor;
+    return result;
 }
 
 int integerPower(int base, int exponent) {
@@ -322,8 +378,11 @@ int run(std::initializer_list<Test> tests) {
     }
     const auto total = tests.size();
     std::cout << "Total: " << total << ", Passed: " << total - failed << ", Failed: " << failed << '\n';
-    if (total == 0) return 2;
-    return failed == 0 ? 0 : 1;
+    std::cout.flush();
+    if (!std::cout) return 2;
+    // Private completion codes. The HorizonLang CLI translates them to 0, 1 and 2.
+    if (total == 0) return 102;
+    return failed == 0 ? 100 : 101;
 }
 }
 )CPP";
@@ -384,21 +443,18 @@ void CppCodeGen::generateAssertion(const FunctionCall& call) {
 }
 
 std::string CppCodeGen::emittedName(const std::string& name) const {
-    if (name == "main") return mode == Mode::Tests ? "horizonλMain" : "hl_main";
+    if (name == "main") return "horizonλMain";
+    if (name == "std") return "horizonλStd";
     return name;
 }
 
 void CppCodeGen::generateFunctionDefinition(const std::shared_ptr<Function>& funcDef) {
     codeStream << "\n";
-    TypePtr returnType = funcDef->returnType;
-    if (!returnType) {
-        returnType = inferFunctionReturnType(funcDef);
-    }
-    generateType(returnType);
+    generateType(funcDef->returnType);
     codeStream << " " << emittedName(funcDef->name) << "(";
     for (size_t i = 0; i < funcDef->parameters.size(); ++i) {
         generateType(funcDef->parameters[i].first);
-        codeStream << " " << funcDef->parameters[i].second;
+        codeStream << " " << emittedName(funcDef->parameters[i].second);
         if (i < funcDef->parameters.size() - 1) {
             codeStream << ", ";
         }
@@ -430,7 +486,7 @@ void CppCodeGen::generateStatement(const StmtPtr& stmt) {
             codeStream << "const ";
         }
         generateType(varDecl->type);
-        codeStream << " " << varDecl->name;
+        codeStream << " " << emittedName(varDecl->name);
         if (varDecl->initializer) {
             codeStream << " = ";
             generateExpression(varDecl->initializer);
@@ -528,11 +584,16 @@ void CppCodeGen::generateStatement(const StmtPtr& stmt) {
         }
 
         indent();
-        codeStream << "for (int " << forStmt->iterator << " = " << start << "; "
-                   << "(" << step << " > 0 ? " << forStmt->iterator << " < " << end << " : "
-                   << forStmt->iterator << " > " << end << "); "
-                   << forStmt->iterator << " += " << step << ") {\n";
+        const auto iterator = emittedName(forStmt->iterator);
+        const auto position = mode == Mode::Tests ? "horizonλPosition" : iterator;
+        codeStream << (mode == Mode::Tests ? "for (std::int64_t " : "for (int ") << position << " = " << start << "; "
+                   << "(" << step << " > 0 ? " << position << " < " << end << " : "
+                   << position << " > " << end << "); " << position << " += " << step << ") {\n";
         indentLevel++;
+        if (mode == Mode::Tests) {
+            indent();
+            codeStream << "int " << iterator << " = static_cast<int>(" << position << ");\n";
+        }
         for (const auto& s : forStmt->body) {
             generateStatement(s);
         }
@@ -560,7 +621,7 @@ void CppCodeGen::generateStatement(const StmtPtr& stmt) {
         }
         indentLevel--;
         indent();
-        codeStream << "} catch (std::exception& " << tryCatch->exceptionName << ") {\n";
+        codeStream << "} catch (std::exception& " << emittedName(tryCatch->exceptionName) << ") {\n";
         indentLevel++;
         for (const auto& s : tryCatch->catchBlock) {
             generateStatement(s);
@@ -608,17 +669,27 @@ void CppCodeGen::generateExpression(const ExprPtr& expr) {
             codeStream << "}";
         }
     } else if (auto ident = std::dynamic_pointer_cast<Identifier>(expr)) {
-        codeStream << (mode == Mode::Tests ? ident->name : emittedName(ident->name));
+        codeStream << emittedName(ident->name);
     } else if (auto binaryOp = std::dynamic_pointer_cast<BinaryOp>(expr)) {
-        if (binaryOp->op == BinaryOp::Operator::DIV) {
-            codeStream << (mode == Mode::Tests ? "::horizonλ::divide(" : "safe_divide(");
+        using Operator = BinaryOp::Operator;
+        const bool remainder = binaryOp->op == Operator::MOD;
+        if (binaryOp->op == Operator::DIV || (mode == Mode::Tests && remainder)) {
+            const bool fractional = binaryOp->type && binaryOp->type->kind == Type::Kind::FLOAT;
+            codeStream << (fractional ? "::horizonλ::divideFloat("
+                           : mode == Mode::Tests ? "::horizonλ::divideOrRemainder(" : "::horizonλ::divideInt(");
             generateExpression(binaryOp->left);
             codeStream << ", ";
             generateExpression(binaryOp->right);
+            if (mode == Mode::Tests && !fractional) codeStream << (remainder ? ", true" : ", false");
             codeStream << ")";
         } else {
+            const bool checkRange = mode == Mode::Tests && binaryOp->type->kind == Type::Kind::INT &&
+                                    (binaryOp->op == Operator::ADD || binaryOp->op == Operator::SUB ||
+                                     binaryOp->op == Operator::MUL);
+            if (checkRange) codeStream << "::horizonλ::checkedInt(static_cast<std::int64_t>(";
             codeStream << "(";
             generateExpression(binaryOp->left);
+            if (checkRange) codeStream << "))";
             codeStream << " " << getOperatorString(binaryOp->op) << " ";
             generateExpression(binaryOp->right);
             codeStream << ")";
@@ -667,6 +738,9 @@ void CppCodeGen::generateExpression(const ExprPtr& expr) {
                 codeStream << "    const std::string horizonλNew = ";
                 generateExpression(funcCall->arguments[1]);
                 codeStream << ";\n";
+                if (mode == Mode::Tests) {
+                    codeStream << "    if (horizonλOld.empty()) throw std::invalid_argument(\"Empty replacement pattern in test mode\");\n";
+                }
                 codeStream << "    std::string::size_type horizonλPos = 0;\n"
                               "    while ((horizonλPos = horizonλText.find(horizonλOld, horizonλPos)) != std::string::npos) {\n"
                               "        horizonλText.replace(horizonλPos, horizonλOld.length(), horizonλNew);\n"
@@ -680,17 +754,29 @@ void CppCodeGen::generateExpression(const ExprPtr& expr) {
                 generateExpression(funcCall->arguments[0]);
                 codeStream << ")";
             } else if (memberAccess->memberName == "prepend") {
-                generateExpression(memberAccess->object);
-                codeStream << ".insert(";
-                generateExpression(memberAccess->object);
-                codeStream << ".begin(), ";
+                if (mode == Mode::Tests) {
+                    codeStream << "::horizonλ::prepend(";
+                    generateExpression(memberAccess->object);
+                    codeStream << ", ";
+                } else {
+                    generateExpression(memberAccess->object);
+                    codeStream << ".insert(";
+                    generateExpression(memberAccess->object);
+                    codeStream << ".begin(), ";
+                }
                 generateExpression(funcCall->arguments[0]);
                 codeStream << ")";
             } else if (memberAccess->memberName == "remove") {
-                generateExpression(memberAccess->object);
-                codeStream << ".erase(";
-                generateExpression(memberAccess->object);
-                codeStream << ".begin() + ";
+                if (mode == Mode::Tests) {
+                    codeStream << "::horizonλ::remove(";
+                    generateExpression(memberAccess->object);
+                    codeStream << ", ";
+                } else {
+                    generateExpression(memberAccess->object);
+                    codeStream << ".erase(";
+                    generateExpression(memberAccess->object);
+                    codeStream << ".begin() + ";
+                }
                 generateExpression(funcCall->arguments[0]);
                 codeStream << ")";
             } else if (memberAccess->memberName == "empty") {
@@ -732,14 +818,21 @@ void CppCodeGen::generateExpression(const ExprPtr& expr) {
                 if (mode == Mode::Tests) codeStream << ")";
             } else if (memberAccess->memberName == "abs") {
                 // std::abs(x)
-                codeStream << "std::abs(";
+                const bool checkRange = mode == Mode::Tests && funcCall->type->kind == Type::Kind::INT;
+                if (checkRange) codeStream << "::horizonλ::checkedInt(std::abs(static_cast<std::int64_t>(";
+                else codeStream << "std::abs(";
                 generateExpression(funcCall->arguments[0]);
-                codeStream << ")";
-            } if (memberAccess->memberName == "fact") {
-                // Factorial
-                codeStream << "([&]() { return static_cast<int>(std::tgamma(";
-                generateExpression(memberAccess->object); // `a`
-                codeStream << "+ 1)); })()";
+                codeStream << (checkRange ? ")))" : ")");
+            } else if (memberAccess->memberName == "fact") {
+                if (mode == Mode::Tests) {
+                    codeStream << "::horizonλ::factorial(";
+                    generateExpression(memberAccess->object);
+                    codeStream << ")";
+                } else {
+                    codeStream << "([&]() { return static_cast<int>(std::tgamma(";
+                    generateExpression(memberAccess->object);
+                    codeStream << "+ 1)); })()";
+                }
             } else if (memberAccess->memberName == "isEven") {
                 // Check if even
                 codeStream << "([&]() { return (";
@@ -773,9 +866,9 @@ void CppCodeGen::generateExpression(const ExprPtr& expr) {
                     codeStream << ")";
                 }
                 else if (argType->kind == Type::Kind::FLOAT) {
-                    codeStream << "static_cast<int>(";
+                    codeStream << (mode == Mode::Tests ? "::horizonλ::checkedInt(std::trunc(" : "static_cast<int>(");
                     generateExpression(funcCall->arguments[0]);
-                    codeStream << ")";
+                    codeStream << (mode == Mode::Tests ? "))" : ")");
                 }
                 else if (argType->kind == Type::Kind::BOOL) {
                     codeStream << "(";
@@ -838,19 +931,28 @@ void CppCodeGen::generateExpression(const ExprPtr& expr) {
         codeStream << " = ";
         generateExpression(assignment->value);
     } else if (auto listAccess = std::dynamic_pointer_cast<ListAccess>(expr)) {
+        if (mode == Mode::Tests) codeStream << "::horizonλ::indexed(";
         generateExpression(listAccess->list);
-        codeStream << "[";
+        codeStream << (mode == Mode::Tests ? ", " : "[");
         generateExpression(listAccess->index);
-        codeStream << "]";
+        codeStream << (mode == Mode::Tests ? ")" : "]");
     } else if (auto unaryOp = std::dynamic_pointer_cast<UnaryOp>(expr)) {
-        codeStream << (unaryOp->op == UnaryOp::Operator::NOT ? "!" : "-");
+        const bool checkRange = mode == Mode::Tests && unaryOp->op == UnaryOp::Operator::MINUS &&
+                                unaryOp->type->kind == Type::Kind::INT;
+        if (checkRange) {
+            codeStream << "::horizonλ::checkedInt(-static_cast<std::int64_t>(";
+        } else {
+            codeStream << (unaryOp->op == UnaryOp::Operator::NOT ? "!" : "-");
+        }
         generateExpression(unaryOp->operand);
+        if (checkRange) codeStream << "))";
     } else {
         // Other expressions
     }
 }
 
 void CppCodeGen::generateType(const TypePtr& type) {
+    if (!type) throw std::runtime_error("Cannot generate C++ for a type that could not be inferred.");
     switch (type->kind) {
         case Type::Kind::INT:
             codeStream << "int";
@@ -901,17 +1003,6 @@ void CppCodeGen::indent() {
     for (int i = 0; i < indentLevel; ++i) {
         codeStream << "    ";
     }
-}
-
-TypePtr CppCodeGen::inferFunctionReturnType(const std::shared_ptr<Function>& funcDef) {
-    for (const auto& stmt : funcDef->body) {
-        if (auto returnStmt = std::dynamic_pointer_cast<Return>(stmt)) {
-            if (returnStmt->value && returnStmt->value->type) {
-                return returnStmt->value->type;
-            }
-        }
-    }
-    return std::make_shared<Type>(Type::Kind::VOID);
 }
 
 void CppCodeGen::writeToFile(const std::string& filename, const std::string& code) {

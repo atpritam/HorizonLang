@@ -207,11 +207,13 @@ int execute(const std::shared_ptr<Program>& program, Target target, bool test, c
         PythonCodeGen generator;
         writeGeneratedSource(source, generator.generate(program, test ? PythonCodeGen::Mode::Tests
                                                                         : PythonCodeGen::Mode::Program));
-        // A Python syntax error and a completed failing suite both exit with 1.
-        if (test && runProcess({"python3", "-I", "-m", "py_compile", source}) != 0) {
-            throw std::runtime_error("Generated Python compilation failed.");
+        if (test) {
+            if (runProcess({"python3", "-I", "-X", "utf8", "-m", "py_compile", source}) != 0) {
+                throw std::runtime_error("Generated Python compilation failed.");
+            }
+            return runProcess({"python3", "-I", "-X", "utf8", source});
         }
-        if (!test) std::cout << "\nCompiling and running Python code...\n\n";
+        std::cout << "\nCompiling and running Python code...\n\n";
         return runProcess({"python3", source});
     }
 
@@ -275,7 +277,7 @@ int main(int argc, char* argv[]) {
 
         validateMode(*program, options.test);
         SemanticAnalyzer analyzer;
-        if (!analyzer.analyze(program)) {
+        if (!analyzer.analyze(program, options.test)) {
             std::cerr << "Semantic analysis failed due to errors.\n";
             for (const auto& error : analyzer.getErrors()) std::cerr << error << '\n';
             return errorStatus;
@@ -287,8 +289,15 @@ int main(int argc, char* argv[]) {
             TemporaryDirectory artifacts;
             const auto status = execute(program, target, options.test, artifacts.path());
             if (!options.test) return status == 0 ? 0 : 1;
-            if (status <= 2) return status;
-            throw std::runtime_error("Generated test runner exited with unexpected status " + std::to_string(status) + ".");
+            // The backends emit a completion code only after flushing the test report.
+            switch (status) {
+                case 100: return 0;
+                case 101: return 1;
+                case 102: return 2;
+                default:
+                    throw std::runtime_error("Generated test runner did not complete (exit status " +
+                                             std::to_string(status) + ").");
+            }
         }
         return execute(program, target, false, fs::current_path()) == 0 ? 0 : 1;
     } catch (const std::exception& error) {

@@ -12,7 +12,7 @@
 
 class SemanticAnalyzer {
 public:
-    bool analyze(const std::shared_ptr<Program>& program);
+    bool analyze(const std::shared_ptr<Program>& program, bool testMode = false);
     const std::vector<std::string>& getErrors() const;
 
 private:
@@ -25,8 +25,8 @@ private:
     std::unordered_map<std::string, std::vector<TypePtr>> functionSignatures;
     std::unordered_map<std::string, TypePtr> functionReturnTypes;
 
-    bool hasReturnStatement = false;
     bool inTest = false;
+    bool testMode = false;
 
     void addError(const std::string& message);
     void checkStatement(const std::shared_ptr<Statement>& stmt);
@@ -58,4 +58,5 @@ private:
     TypePtr lookupVariable(const std::string& name);
     bool isVariableDeclared(const std::string& name) const;
     bool isVariableConst(const std::string& name) const;
+    bool rejectConstCollectionMutation(const ExprPtr& expression);
 };

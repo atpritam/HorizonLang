@@ -1,4 +1,5 @@
 #include "SemanticAnalyzer.h"
+#include <algorithm>
 #include <unordered_set>
 
 namespace {
@@ -8,9 +9,29 @@ FunctionCall::AssertionKind assertionKindFor(const std::string& name) {
     if (name == "assertFalse") return FunctionCall::AssertionKind::False;
     return FunctionCall::AssertionKind::None;
 }
+
+bool blockReturns(const std::vector<StmtPtr>& body) {
+    for (const auto& stmt : body) {
+        if (std::dynamic_pointer_cast<Return>(stmt)) return true;
+        if (auto branch = std::dynamic_pointer_cast<If>(stmt)) {
+            if (blockReturns(branch->thenBlock) && blockReturns(branch->elseBlock) &&
+                std::ranges::all_of(branch->elifBlocks, [](const auto& arm) { return blockReturns(arm.second); })) {
+                return true;
+            }
+        } else if (auto handler = std::dynamic_pointer_cast<TryCatch>(stmt)) {
+            if (blockReturns(handler->tryBlock) && blockReturns(handler->catchBlock)) return true;
+        }
+    }
+    return false;
 }
 
-bool SemanticAnalyzer::analyze(const std::shared_ptr<Program>& program) {
+bool hasKnownElementTypes(const TypePtr& type) {
+    return type && (type->kind != Type::Kind::LIST || hasKnownElementTypes(type->elementType));
+}
+}
+
+bool SemanticAnalyzer::analyze(const std::shared_ptr<Program>& program, bool testMode) {
+    this->testMode = testMode;
     enterScope(); // Start the global scope
     loopDepth = 0;
 
@@ -123,8 +144,8 @@ bool SemanticAnalyzer::isVariableDeclared(const std::string& name) const {
 
 void SemanticAnalyzer::checkStatement(const std::shared_ptr<Statement>& stmt) {
     if (auto tryCatch = std::dynamic_pointer_cast<TryCatch>(stmt)) {
-        if (tryCatch->exceptionName == "Math") {
-            addError("Exception variable cannot be named 'Math' as it is reserved.");
+        if (isVariableDeclared(tryCatch->exceptionName) || functionSignatures.contains(tryCatch->exceptionName)) {
+            addError("Catch variable '" + tryCatch->exceptionName + "' shadows an existing binding.");
         }
         // Check try block
         enterScope();
@@ -199,6 +220,7 @@ TypePtr SemanticAnalyzer::checkExpression(const std::shared_ptr<Expression>& exp
             addError("Variable '" + identifier->name + "' used before initialization.");
         }
         identifier->type = varType; // Assign type to identifier
+        identifier->isConstantCollection = varType->kind == Type::Kind::LIST && isVariableConst(identifier->name);
         return varType;
     }
     else if (auto literal = std::dynamic_pointer_cast<Literal>(expr)) {
@@ -222,11 +244,11 @@ TypePtr SemanticAnalyzer::checkExpression(const std::shared_ptr<Expression>& exp
                     elementType = elemType;
                 } else if (!areTypesCompatible(elementType, elemType)) {
                     mixedTypes = true;
-                    // Test bodies still need to reject assertions in later elements.
-                    if (!inTest) break;
+                    if (!testMode) break;
                 }
             }
             if (mixedTypes) {
+                if (testMode) addError("List literals in test mode must have compatible element types.");
                 elementType = nullptr; // Indicate mixed types
             }
             litType = std::make_shared<Type>(Type::Kind::LIST, elementType);
@@ -283,10 +305,7 @@ TypePtr SemanticAnalyzer::checkExpression(const std::shared_ptr<Expression>& exp
     }
     else if (auto listAccess = std::dynamic_pointer_cast<ListAccess>(expr)) {
         checkListOperation(listAccess);
-        TypePtr listType = checkExpression(listAccess->list);
-        TypePtr elementType = (listType->kind == Type::Kind::LIST && listType->elementType) ? listType->elementType : std::make_shared<Type>(Type::Kind::VOID);
-        listAccess->type = elementType; // Assign type to list access
-        return elementType;
+        return listAccess->type;
     }
     else if (auto memberAccess = std::dynamic_pointer_cast<MemberAccess>(expr)) {
         TypePtr objectType = checkExpression(memberAccess->object);
@@ -331,17 +350,19 @@ void SemanticAnalyzer::checkVarDeclaration(const std::shared_ptr<VarDecl>& varDe
     }
 
     currentScope()[varDecl->name] = varDecl->type;
-    currentInitializedScope()[varDecl->name] = varDecl->initializer != nullptr;
+    currentInitializedScope()[varDecl->name] = false;
 
     if (varDecl->isConst) {
         constScopeStack.back().insert(varDecl->name);
     }
 
     if (varDecl->initializer) {
+        const auto errorsBefore = errors.size();
         TypePtr initType = checkExpression(varDecl->initializer);
         if (!areTypesCompatible(varDecl->type, initType)) {
             addError("Type mismatch in variable initialization: " + varDecl->name);
         }
+        currentInitializedScope()[varDecl->name] = errors.size() == errorsBefore;
     } else if (varDecl->isConst) {
         addError("Const variable must be initialized: " + varDecl->name);
     }
@@ -362,21 +383,22 @@ void SemanticAnalyzer::checkAssignment(const std::shared_ptr<Assignment>& assign
         }
 
         TypePtr targetType = lookupVariable(identifier->name);
+        const auto errorsBefore = errors.size();
         TypePtr valueType = checkExpression(assignment->value);
 
         if (!areTypesCompatible(targetType, valueType)) {
             addError("Type mismatch in assignment to: " + identifier->name);
         }
-        currentInitializedScope()[identifier->name] = true;
+        if (errors.size() == errorsBefore) currentInitializedScope()[identifier->name] = true;
     } else if (auto listAccess = std::dynamic_pointer_cast<ListAccess>(assignment->target)) {
+        if (rejectConstCollectionMutation(listAccess)) return;
         checkListOperation(listAccess);
-        TypePtr listType = checkExpression(listAccess->list);
-        if (listType->kind != Type::Kind::LIST || !listType->elementType) {
+        if (listAccess->type->kind == Type::Kind::VOID) {
             addError("Cannot assign to an element of a non-list type or list with unknown element type.");
             return;
         }
         TypePtr valueType = checkExpression(assignment->value);
-        if (!areTypesCompatible(listType->elementType, valueType)) {
+        if (!areTypesCompatible(listAccess->type, valueType)) {
             addError("Type mismatch in list assignment.");
         }
     } else {
@@ -396,7 +418,6 @@ void SemanticAnalyzer::checkFunction(const std::shared_ptr<Function>& function) 
     enterScope();
     currentFunctionName = function->name;
     currentFunctionReturnType = std::nullopt; // Return type will be inferred
-    hasReturnStatement = false;
 
     // Check parameter types and names
     std::unordered_set<std::string> paramNames;
@@ -418,7 +439,14 @@ void SemanticAnalyzer::checkFunction(const std::shared_ptr<Function>& function) 
         currentFunctionReturnType = std::make_shared<Type>(Type::Kind::VOID);
     }
 
-    functionReturnTypes[function->name] = currentFunctionReturnType.value();
+    function->returnType = currentFunctionReturnType.value();
+    functionReturnTypes[function->name] = function->returnType;
+    if (function->returnType->kind != Type::Kind::VOID && !blockReturns(function->body)) {
+        addError("Function '" + function->name + "' can reach its end without returning a value.");
+    }
+    if (testMode && !hasKnownElementTypes(function->returnType)) {
+        addError("Function '" + function->name + "' returns a list with an unknown element type. Return a typed list.");
+    }
 
     currentFunctionReturnType = std::nullopt;
     currentFunctionName = "";
@@ -435,8 +463,6 @@ void SemanticAnalyzer::checkReturnStatement(const std::shared_ptr<Return>& retur
         addError("Return statement outside of function");
         return;
     }
-
-    hasReturnStatement = true;
 
     TypePtr returnType;
     if (returnStmt->value) {
@@ -460,6 +486,7 @@ void SemanticAnalyzer::checkReturnStatement(const std::shared_ptr<Return>& retur
                      ", got " + ASTPrinter::typeKindToString(returnType->kind));
         }
     }
+    returnStmt->returnsFloat = currentFunctionReturnType.value()->kind == Type::Kind::FLOAT;
 }
 
 
@@ -582,6 +609,10 @@ TypePtr SemanticAnalyzer::checkFunctionCall(const std::shared_ptr<FunctionCall>&
         // Check if the method is called on a list
         if (objectType->kind == Type::Kind::LIST) {
             std::string methodName = memberAccess->memberName;
+            if ((methodName == "append" || methodName == "prepend" || methodName == "remove" ||
+                 methodName == "empty") && rejectConstCollectionMutation(memberAccess->object)) {
+                return std::make_shared<Type>(Type::Kind::VOID);
+            }
 
             if (methodName == "append" || methodName == "prepend") {
                 // `append` and `prepend` require exactly one argument
@@ -808,15 +839,9 @@ void SemanticAnalyzer::checkListOperation(const std::shared_ptr<ListAccess>& lis
 }
 
 void SemanticAnalyzer::checkForLoop(const std::shared_ptr<For>& forLoop) {
-    enterScope();
-
-    if (forLoop->iterator == "Math") {
-        addError("Loop iterator cannot be named 'Math' as it is reserved.");
+    if (isVariableDeclared(forLoop->iterator) || functionSignatures.contains(forLoop->iterator)) {
+        addError("Loop iterator '" + forLoop->iterator + "' shadows an existing binding.");
     }
-
-    // Mark the iterator as an initialized integer
-    currentScope()[forLoop->iterator] = std::make_shared<Type>(Type::Kind::INT);
-    currentInitializedScope()[forLoop->iterator] = true;
 
     TypePtr startType = checkExpression(forLoop->start);
     TypePtr endType = checkExpression(forLoop->end);
@@ -844,6 +869,9 @@ void SemanticAnalyzer::checkForLoop(const std::shared_ptr<For>& forLoop) {
         }
     }
 
+    enterScope();
+    currentScope()[forLoop->iterator] = std::make_shared<Type>(Type::Kind::INT);
+    currentInitializedScope()[forLoop->iterator] = true;
     for (const auto& stmt : forLoop->body) {
         checkStatement(stmt);
     }
@@ -948,6 +976,11 @@ TypePtr SemanticAnalyzer::getTypeFromBinaryOp(BinaryOp::Operator op, TypePtr lef
         case BinaryOp::Operator::GT:
         case BinaryOp::Operator::LE:
         case BinaryOp::Operator::GE:
+            if (left->kind == Type::Kind::VOID || right->kind == Type::Kind::VOID ||
+                left->kind == Type::Kind::MATHOBJECT || right->kind == Type::Kind::MATHOBJECT) {
+                addError("Comparison operators require values.");
+                return std::make_shared<Type>(Type::Kind::VOID);
+            }
             if (!areTypesCompatible(left, right) && !areTypesCompatible(right, left)) {
                 addError("Comparison operators require compatible types");
                 return std::make_shared<Type>(Type::Kind::VOID);
@@ -1011,6 +1044,17 @@ bool SemanticAnalyzer::isVariableConst(const std::string& name) const {
         if (symbolTableStack[i - 1].contains(name)) {
             return constScopeStack[i - 1].contains(name);
         }
+    }
+    return false;
+}
+
+bool SemanticAnalyzer::rejectConstCollectionMutation(const ExprPtr& expression) {
+    auto root = expression;
+    while (auto element = std::dynamic_pointer_cast<ListAccess>(root)) root = element->list;
+    if (auto identifier = std::dynamic_pointer_cast<Identifier>(root);
+        identifier && isVariableConst(identifier->name)) {
+        addError("Cannot mutate constant collection: " + identifier->name);
+        return true;
     }
     return false;
 }
