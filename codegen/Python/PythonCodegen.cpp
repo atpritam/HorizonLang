@@ -135,8 +135,10 @@ def _horizon_λ_value(value):
         return "false"
     return _horizon_λ_builtins.repr(value)
 
-def _horizon_λ_check(assertion, actual, expected):
-    if _horizon_λ_builtins.type(actual) is not _horizon_λ_builtins.type(expected) or actual != expected:
+def _horizon_λ_check(assertion, actual, expected, operand_type):
+    if _horizon_λ_builtins.type(actual) is not operand_type or _horizon_λ_builtins.type(expected) is not operand_type:
+        raise _horizon_λ_AssertionFailure(f"{assertion}: operand does not match its HorizonLang type")
+    if actual != expected:
         raise _horizon_λ_AssertionFailure(
             f"{assertion}: expected {_horizon_λ_value(expected)}, actual {_horizon_λ_value(actual)}"
         )
@@ -201,7 +203,7 @@ void PythonCodeGen::generateAssertion(const FunctionCall& call) {
     } else {
         output << (kind == Kind::True ? "True" : "False");
     }
-    output << ")\n";
+    output << ", _horizon_λ_builtins." << convertType(call.arguments[0]->type) << ")\n";
 }
 
 void PythonCodeGen::generateBlock(const std::vector<StmtPtr>& body) {

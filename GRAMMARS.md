@@ -493,6 +493,8 @@ MathMethodName       ::= 'sqrt'
 
 - Mathematical functions are accessed via the `Math` object.
 - Supports square root, power, rounding, and absolute value operations.
+- `Math.power(base, exponent)` returns a `float`, including when both arguments are
+  integers. An integer assignment requires an explicit `INT(...)` conversion.
 
 **Examples:**
 
