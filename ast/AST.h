@@ -64,6 +64,7 @@ public:
 class Identifier : public Expression {
 public:
     std::string name;
+    bool isConstantCollection = false;
 
     Identifier(std::string n)
         : name(std::move(n)) {}
@@ -216,6 +217,7 @@ public:
 class Return : public Statement {
 public:
     ExprPtr value;
+    bool returnsFloat = false;
 
     explicit Return(ExprPtr v)
         : value(std::move(v)) {}

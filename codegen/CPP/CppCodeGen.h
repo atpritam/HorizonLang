@@ -33,7 +33,6 @@ private:
 
     void indent();
     bool isNegativeLiteral(const ExprPtr& expr);
-    TypePtr inferFunctionReturnType(const std::shared_ptr<Function>& funcDef);
 
     // Indentation level
     int indentLevel = 1;

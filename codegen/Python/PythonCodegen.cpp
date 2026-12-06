@@ -1,5 +1,7 @@
 #include "PythonCodegen.h"
 #include <fstream>
+#include <iomanip>
+#include <limits>
 #include <stdexcept>
 #include <sstream>
 #include <string_view>
@@ -90,6 +92,9 @@ std::string PythonCodeGen::generate(const std::shared_ptr<Program>& program, Mod
     mode = generationMode;
     output.str("");
     output.clear();
+    output << std::setprecision(mode == Mode::Tests ? std::numeric_limits<double>::max_digits10 : 6);
+    if (mode == Mode::Tests) output << std::showpoint;
+    else output << std::noshowpoint;
     indentLevel = 0;
     updateIndent();
     inFunction = false;
@@ -98,8 +103,12 @@ std::string PythonCodeGen::generate(const std::shared_ptr<Program>& program, Mod
 
     // Python imports
     output << "# Generated Python code\n";
-    output << "from typing import List, Any\n\n";
-    output << "import math\n\n";
+    output << "from typing import List as _horizon_λ_List, Any as _horizon_λ_Any\n";
+    output << "import builtins as _horizon_λ_builtins\n";
+    output << "import copy as _horizon_λ_copy\n";
+    output << "import math as _horizon_λ_math\n\n";
+    output << "def _horizon_λ_range(start, end, step=1):\n"
+              "    return _horizon_λ_builtins.range(start, end, step if start < end else -step)\n\n";
 
     if (mode == Mode::Tests) {
         generateTests(program);
@@ -123,10 +132,37 @@ void PythonCodeGen::generateTests(const std::shared_ptr<Program>& program) {
         }
     }
 
-    output << R"PY(import builtins as _horizon_λ_builtins
+    output << R"PY(import sys as _horizon_λ_sys
 
 class _horizon_λ_AssertionFailure(_horizon_λ_builtins.BaseException):
     pass
+
+def _horizon_λ_checked_int(value):
+    if _horizon_λ_builtins.type(value) is not _horizon_λ_builtins.int or not -2147483648 <= value <= 2147483647:
+        raise _horizon_λ_builtins.OverflowError("Result is not representable as a HorizonLang int")
+    return value
+
+def _horizon_λ_factorial(value):
+    if not 0 <= value <= 12:
+        raise _horizon_λ_builtins.ValueError("Integer factorial requires an operand between 0 and 12")
+    return _horizon_λ_math.factorial(value)
+
+def _horizon_λ_sub(text, old, new):
+    if not old:
+        raise _horizon_λ_builtins.ValueError("Empty replacement pattern in test mode")
+    return text.replace(old, new)
+
+def _horizon_λ_divmod(left, right, remainder):
+    _horizon_λ_checked_int(left)
+    _horizon_λ_checked_int(right)
+    if right == 0:
+        raise _horizon_λ_builtins.ZeroDivisionError("Integer division or remainder by zero")
+    if left == -2147483648 and right == -1:
+        raise _horizon_λ_builtins.OverflowError("Integer division or remainder overflow")
+    quotient, rest = _horizon_λ_builtins.divmod(left, right)
+    if rest and (left < 0) != (right < 0):
+        raise _horizon_λ_builtins.ValueError("Integer division or remainder with mixed signs and a nonzero remainder")
+    return rest if remainder else quotient
 
 def _horizon_λ_value(value):
     if value is True:
@@ -160,9 +196,11 @@ def _horizon_λ_run(tests):
         else:
             _horizon_λ_builtins.print(f"PASS {label}")
     _horizon_λ_builtins.print(f"Total: {total}, Passed: {total - failed}, Failed: {failed}")
+    _horizon_λ_sys.stdout.flush()
+    # Private completion codes. The HorizonLang CLI translates them to 0, 1 and 2.
     if total == 0:
-        return 2
-    return 1 if failed else 0
+        return 102
+    return 101 if failed else 100
 
 )PY";
 
@@ -203,7 +241,7 @@ void PythonCodeGen::generateAssertion(const FunctionCall& call) {
     } else {
         output << (kind == Kind::True ? "True" : "False");
     }
-    output << ", _horizon_λ_builtins." << convertType(call.arguments[0]->type) << ")\n";
+    output << ", " << convertType(call.arguments[0]->type) << ")\n";
 }
 
 void PythonCodeGen::generateBlock(const std::vector<StmtPtr>& body) {
@@ -265,7 +303,10 @@ void PythonCodeGen::generateStatement(const StmtPtr& stmt) {
 void PythonCodeGen::generateVarDecl(const std::shared_ptr<VarDecl>& varDecl) {
     output << currentIndent << varDecl->name << " = ";
     if (varDecl->initializer) {
+        const bool copyCollection = varDecl->isConst && varDecl->type->kind == Type::Kind::LIST;
+        if (copyCollection) output << "_horizon_λ_copy.deepcopy(";
         generateExpression(varDecl->initializer);
+        if (copyCollection) output << ")";
     } else {
         output << "None";
     }
@@ -305,6 +346,7 @@ void PythonCodeGen::generateFunction(const std::shared_ptr<Function>& func) {
     for (const auto& stmt : func->body) {
         collectAssignedVariables(stmt, assignedGlobals);
     }
+    for (const auto& param : func->parameters) assignedGlobals.erase(param.second);
     inFunction = false;
 
     // function body
@@ -466,7 +508,10 @@ void PythonCodeGen::generateExpression(const ExprPtr& expr) {
     }
     else if (auto identifier = std::dynamic_pointer_cast<Identifier>(expr)) {
             if (identifier->name == "Math") {
-                output << "math";
+                output << "_horizon_λ_math";
+            }
+            else if (identifier->isConstantCollection) {
+                output << "_horizon_λ_copy.deepcopy(" << identifier->name << ")";
             }
             else {
                 output << identifier->name;
@@ -497,28 +542,24 @@ void PythonCodeGen::generateExpression(const ExprPtr& expr) {
 
 // binary operation
 void PythonCodeGen::generateBinaryOp(const std::shared_ptr<BinaryOp>& binOp) {
+    using Operator = BinaryOp::Operator;
+    const bool integerOperands = binOp->left->type && binOp->right->type &&
+                                 binOp->left->type->kind == Type::Kind::INT &&
+                                 binOp->right->type->kind == Type::Kind::INT;
+    if (mode == Mode::Tests && integerOperands && (binOp->op == Operator::DIV || binOp->op == Operator::MOD)) {
+        output << "_horizon_λ_divmod(";
+        generateExpression(binOp->left);
+        output << ", ";
+        generateExpression(binOp->right);
+        output << (binOp->op == Operator::MOD ? ", True)" : ", False)");
+        return;
+    }
+    const bool checkRange = mode == Mode::Tests && integerOperands &&
+                            (binOp->op == Operator::ADD || binOp->op == Operator::SUB || binOp->op == Operator::MUL);
+    if (checkRange) output << "_horizon_λ_checked_int";
     output << "(";
     generateExpression(binOp->left);
-
-    std::string opStr = binaryOperatorToString(binOp->op);
-
-    // Handle division operator
-    if (binOp->op == BinaryOp::Operator::DIV) {
-        // Check operand types
-        TypePtr leftType = binOp->left->type;
-        TypePtr rightType = binOp->right->type;
-
-        // If both operands are integers, we use // for integer division
-        if (leftType && rightType &&
-            leftType->kind == Type::Kind::INT &&
-            rightType->kind == Type::Kind::INT) {
-            opStr = "//";
-            } else {
-                // Otherwise, we use / for floating-point division
-                opStr = "/";
-            }
-    }
-
+    const auto opStr = binOp->op == Operator::DIV && integerOperands ? "//" : binaryOperatorToString(binOp->op);
     output << " " << opStr << " ";
     generateExpression(binOp->right);
     output << ")";
@@ -546,8 +587,12 @@ std::string PythonCodeGen::binaryOperatorToString(BinaryOp::Operator op) {
 
 // unary operation
 void PythonCodeGen::generateUnaryOp(const std::shared_ptr<UnaryOp>& unaryOp) {
+    const bool checkRange = mode == Mode::Tests && unaryOp->op == UnaryOp::Operator::MINUS &&
+                            unaryOp->type->kind == Type::Kind::INT;
+    if (checkRange) output << "_horizon_λ_checked_int(";
     output << unaryOperatorToString(unaryOp->op);
     generateExpression(unaryOp->operand);
+    if (checkRange) output << ")";
 }
 
 std::string PythonCodeGen::unaryOperatorToString(UnaryOp::Operator op) {
@@ -566,7 +611,7 @@ void PythonCodeGen::generateFunctionCall(const std::shared_ptr<FunctionCall>& ca
 
         if (methodName == "length") {
             // len(obj)
-            output << "len(";
+            output << "_horizon_λ_builtins.len(";
             generateExpression(memberAccess->object);
             output << ")";
         }
@@ -578,6 +623,15 @@ void PythonCodeGen::generateFunctionCall(const std::shared_ptr<FunctionCall>& ca
             output << ":";
             generateExpression(call->arguments[1]); // end
             output << "]";
+        }
+        else if (methodName == "sub" && mode == Mode::Tests) {
+            output << "_horizon_λ_sub(";
+            generateExpression(memberAccess->object);
+            for (const auto& argument : call->arguments) {
+                output << ", ";
+                generateExpression(argument);
+            }
+            output << ")";
         }
         else if (methodName == "concat") {
             // obj + arg0
@@ -594,7 +648,7 @@ void PythonCodeGen::generateFunctionCall(const std::shared_ptr<FunctionCall>& ca
         } // New method implementations
         else if (methodName == "fact" && call->arguments.empty()) {
             // a.fact() -> math.factorial(a)
-            output << "math.factorial(";
+            output << (mode == Mode::Tests ? "_horizon_λ_factorial(" : "_horizon_λ_math.factorial(");
             generateExpression(memberAccess->object);
             output << ")";
         }
@@ -605,12 +659,12 @@ void PythonCodeGen::generateFunctionCall(const std::shared_ptr<FunctionCall>& ca
             output << " % 2 == 0)";
         }
         else if (methodName == "toBinary" && call->arguments.empty()) {
-            output << "bin(";
+            output << "_horizon_λ_builtins.bin(";
             generateExpression(memberAccess->object);
             output << ")[2:]";
         } else if (methodName == "sqrt" || methodName == "power") {
             // math.sqrt(x) or math.pow(x, y)
-            output << "math." ;
+            output << "_horizon_λ_math.";
             if (methodName == "sqrt") {
                 output << "sqrt(";
             } else {
@@ -626,15 +680,18 @@ void PythonCodeGen::generateFunctionCall(const std::shared_ptr<FunctionCall>& ca
         }
         else if (methodName == "round") {
             // round(x)
-            output << "round(";
+            output << "_horizon_λ_builtins.round(";
             generateExpression(call->arguments[0]);
             output << ")";
         }
         else if (methodName == "abs") {
             // abs(x)
-            output << "abs(";
+            const bool checkRange = mode == Mode::Tests && call->type->kind == Type::Kind::INT;
+            if (checkRange) output << "_horizon_λ_checked_int(";
+            output << "_horizon_λ_builtins.abs(";
             generateExpression(call->arguments[0]);
             output << ")";
+            if (checkRange) output << ")";
         }
         else {
 
@@ -699,8 +756,10 @@ void PythonCodeGen::generateFunctionCall(const std::shared_ptr<FunctionCall>& ca
         std::string functionName = identifier->name;
 
         auto it = builtinFunctions.find(functionName);
-        if (it != builtinFunctions.end()) {
-            output << it->second << "(";
+        if (functionName == "INT" || functionName == "FLOAT" || functionName == "STR" || functionName == "input") {
+            const bool checkRange = mode == Mode::Tests && functionName == "INT";
+            if (checkRange) output << "_horizon_λ_checked_int(";
+            output << "_horizon_λ_builtins." << it->second << "(";
             for (size_t i = 0; i < call->arguments.size(); ++i) {
                 generateExpression(call->arguments[i]);
                 if (i < call->arguments.size() - 1) {
@@ -708,6 +767,7 @@ void PythonCodeGen::generateFunctionCall(const std::shared_ptr<FunctionCall>& ca
                 }
             }
             output << ")";
+            if (checkRange) output << ")";
         }
         else {
             // Regular function call
@@ -753,61 +813,18 @@ void PythonCodeGen::generateMemberAccess(const std::shared_ptr<MemberAccess>& me
 void PythonCodeGen::generateTryCatch(const std::shared_ptr<TryCatch>& tryCatch) {
     output << currentIndent << "try:\n";
     generateBlock(tryCatch->tryBlock);
-    output << currentIndent << "except "
-           << (mode == Mode::Tests ? "_horizon_λ_builtins.Exception" : "Exception")
-           << " as " << tryCatch->exceptionName << ":\n";
+    output << currentIndent << "except _horizon_λ_builtins.Exception as " << tryCatch->exceptionName << ":\n";
     generateBlock(tryCatch->catchBlock);
 }
 
 void PythonCodeGen::generateForLoop(const std::shared_ptr<For>& forLoop) {
-    output << currentIndent << "for " << forLoop->iterator << " in range(";
-
-    // start and end expressions
+    output << currentIndent << "for " << forLoop->iterator << " in _horizon_λ_range(";
     generateExpression(forLoop->start);
     output << ", ";
     generateExpression(forLoop->end);
-
-    output << ", ";
-
-    // step based on start and end values
     if (forLoop->step) {
-        // We need to check if the start and end are literals
-        auto startLiteral = std::dynamic_pointer_cast<Literal>(forLoop->start);
-        auto endLiteral = std::dynamic_pointer_cast<Literal>(forLoop->end);
-        auto stepLiteral = std::dynamic_pointer_cast<Literal>(forLoop->step);
-
-        if (startLiteral && endLiteral && stepLiteral) {
-
-            int startValue = std::get<int>(startLiteral->value);
-            int endValue = std::get<int>(endLiteral->value);
-            int stepValue = std::get<int>(stepLiteral->value);
-
-            if ((startValue > endValue && stepValue > 0) || (startValue < endValue && stepValue < 0)) {
-                // Negate the step
-                output << -stepValue;
-            } else {
-                output << stepValue;
-            }
-        } else {
-
-            output << "(";
-            generateExpression(forLoop->step);
-            output << " if (";
-            generateExpression(forLoop->start);
-            output << ") < (";
-            generateExpression(forLoop->end);
-            output << ") else -(";
-            generateExpression(forLoop->step);
-            output << "))";
-        }
-    } else {
-
-        output << "(";
-        output << "1 if (";
-        generateExpression(forLoop->start);
-        output << ") < (";
-        generateExpression(forLoop->end);
-        output << ") else -1)";
+        output << ", ";
+        generateExpression(forLoop->step);
     }
 
     output << "):\n";
@@ -847,13 +864,15 @@ void PythonCodeGen::generateReturnStatement(const std::shared_ptr<Return>& retur
     output << currentIndent << "return";
     if (returnStmt->value) {
         output << " ";
+        if (returnStmt->returnsFloat) output << "_horizon_λ_builtins.float(";
         generateExpression(returnStmt->value);
+        if (returnStmt->returnsFloat) output << ")";
     }
     output << "\n";
 }
 
 void PythonCodeGen::generatePrint(const std::shared_ptr<Print>& printStmt) {
-    output << currentIndent << "print(";
+    output << currentIndent << "_horizon_λ_builtins.print(";
     generateExpression(printStmt->expression);
     output << ")\n";
 }
@@ -878,28 +897,28 @@ void PythonCodeGen::generateExpressionStatement(const std::shared_ptr<Expression
 }
 
 std::string PythonCodeGen::convertType(const TypePtr& type) {
-    if (!type) return "Any";
+    if (!type) return "_horizon_λ_Any";
 
     switch (type->kind) {
         case Type::Kind::INT:
-            return "int";
+            return "_horizon_λ_builtins.int";
         case Type::Kind::FLOAT:
-            return "float";
+            return "_horizon_λ_builtins.float";
         case Type::Kind::STRING:
-            return "str";
+            return "_horizon_λ_builtins.str";
         case Type::Kind::BOOL:
-            return "bool";
+            return "_horizon_λ_builtins.bool";
         case Type::Kind::LIST:
             if (type->elementType) {
-                return "List[" + convertType(type->elementType) + "]";
+                return "_horizon_λ_List[" + convertType(type->elementType) + "]";
             }
             else {
-                return "List[Any]";
+                return "_horizon_λ_List[_horizon_λ_Any]";
             }
         case Type::Kind::VOID:
             return "None";
         default:
-            return "Any";
+            return "_horizon_λ_Any";
     }
 }
 

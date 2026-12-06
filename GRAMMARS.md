@@ -46,7 +46,13 @@ still use `test` as an identifier.
   declarations. Nested test declarations are invalid. Function declarations and
   `return` statements are invalid inside test bodies, including within nested blocks.
 - Each test has an independent local scope. Test bodies can call top-level helpers,
-  including helpers declared later in the file.
+  including helpers declared later in the file. A helper that calls another helper
+  needs its callee's return type to have been inferred, so declare the callee first.
+- Helpers that return values must return on every path. The compiler checks both
+  branches of conditionals and both arms of `try`/`catch`, and treats loops as
+  potentially falling through. A test helper returning a list must return a list
+  whose element type can be inferred. List literals in a suite need compatible
+  element types.
 - Assertion statements use the normal function-call syntax. Within a test body,
   the three assertion names are recognized as built-ins when called as direct
   statements, including in nested control-flow blocks. Calls to these built-ins
@@ -94,6 +100,13 @@ Type                ::= BaseType | ListType
 
 - Variables can be declared as constants using the `const` keyword.
 - Types must be explicitly specified.
+- A variable must be initialized before it is read, including within its own
+  initializer. A constant list cannot be modified through an indexed assignment
+  or a mutating method, including through a nested element. Reading it as a list
+  value yields a copy.
+- A loop iterator or catch variable must use a name distinct from enclosing
+  variable and function bindings. Loop bounds are evaluated before the iterator
+  enters scope.
 
 **Example:**
 

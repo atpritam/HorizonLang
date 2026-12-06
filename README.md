@@ -310,7 +310,7 @@ Total: 2, Passed: 1, Failed: 1
 | --- | --- |
 | `0` | A nonempty suite passed. |
 | `1` | The suite completed with at least one failed test. |
-| `2` | The suite was empty, or there was a usage, source, frontend, generation, compilation, or launch error, including termination of the runner by a signal. |
+| `2` | The suite was empty, or there was a usage, source, frontend, generation, compilation, or runner error, including failure to write the report or termination by a signal. |
 
 A failed assertion ends its test immediately, even inside HorizonLang `try`/`catch`.
 Later tests still run after failed assertions and catchable runtime exceptions. Diagnostics
@@ -318,8 +318,17 @@ use the test declaration's line and column. C++ and Python quote and escape repo
 but some Unicode characters can render differently because C++ does not use Python's
 complete Unicode printability data. Runtime exception descriptions can also differ.
 
-HorizonLang currently targets Linux/POSIX execution, including WSL. Python execution
-requires `python3` on `PATH`. The C++ runner uses the compiler configured by CMake.
+Test mode checks integer arithmetic against a signed 32-bit range and traps division
+or remainder by zero. An integer division or remainder with mixed signs and a
+nonzero remainder raises a catchable error in test mode. Python and C++ round
+such quotients differently in ordinary programs, and those conventions are
+preserved. Test-mode list access and removal check bounds. Negative indices
+count from the end of the list. String replacement with an empty search pattern
+raises a catchable error in test mode.
+
+HorizonLang currently targets Linux/POSIX execution, including WSL. Python test
+execution requires Python 3.7 or later as `python3` on `PATH` and writes reports as
+UTF-8. The C++ runner uses the compiler configured by CMake.
 Tests share a single process. HorizonTest has no process isolation, mocking, fixtures,
 coverage, or per-test timeouts. Fatal signals, hangs, and process termination cannot
 be recovered by the runner.
