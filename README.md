@@ -56,9 +56,9 @@ hello(name);
 
 #### Common Requirements
 
-- **C++ compiler**: Ensure a modern C++ compiler (e.g., GCC, Clang) is installed.
+- **C++ compiler**: Use a compiler with C++20 support, such as GCC or Clang.
 - **Python 3**: Required for Python code compilation and execution.
-- **CMake**: For building the C++ backend.
+- **CMake 3.28.3 or later**: Required to build HorizonLang.
 - **Git**: To clone the repository.
 
 #### If you are using Windows
@@ -141,10 +141,8 @@ Once WSL is set up, you'll need to install the necessary development tools insid
 2. **Build the project using `cmake`:**
 
     ```bash
-    mkdir build && cd build
-    echo 'int main() {}' > output.cpp
-    cmake ..
-    make
+    cmake -S . -B build
+    cmake --build build
     ```
 
 ---
@@ -160,9 +158,10 @@ Once WSL is set up, you'll need to install the necessary development tools insid
 
    Create a `.hl` file with your HorizonLang code, or use examples from the `examples` folder.
    
-   Run this command from build directory to see all available example files:
+   From the repository root, enter the build directory and list the examples:
     ```bash
-    ls ../examples # shows all examples
+    cd build
+    ls ../examples
     ```
 
 3. **Run the Compiler**
@@ -179,6 +178,9 @@ Once WSL is set up, you'll need to install the necessary development tools insid
    - `1` for Python
    - `2` for C++
 
+   Pass `--target python` or `--target cpp` to select a backend without a prompt. Omit
+   the filename to enter ordinary source interactively, ending with a line containing `END`.
+
 5. **Execute the Generated Code**
 
    - **Python**: The compiler will transpile and run `output.py`.
@@ -186,7 +188,8 @@ Once WSL is set up, you'll need to install the necessary development tools insid
 
 6. **Optional: View the Transpiled Files**
 
-   After compilation, you can view the generated Python or C++ files in two ways:
+   With interactive target selection, generated files stay in your working directory.
+   With an explicit `--target`, HorizonLang cleans up the generated files after execution.
 
    - **Using the Terminal**:
 
@@ -208,32 +211,6 @@ Once WSL is set up, you'll need to install the necessary development tools insid
      code . # opens the project in VS Code
      ```
 
-
-7. **Optional: View the Abstract Syntax Tree (AST) Structure**
-
-   To see the AST structure of your HorizonLang program:
-
-   - **Uncomment AST Printing Lines**:
-
-     Open `main.cpp` and uncomment lines 145 and 146 and save it:
-
-     ```cpp
-     // Uncomment lines below to see AST Structure
-     // std::cout << "\nAST structure:" << std::endl;
-     // ASTPrinter::printAST(program);
-     ```
-
-   - **Rebuild and Run**:
-
-     Rebuild the project and run the compiler again to visualize the AST structure:
-
-     ```bash
-     # make sure you are in the build directory 
-     make
-     ./HorizonLang ../examples/Hello.hl
-     ```
-
-     This will print the AST structure to the console, providing a detailed view of the parsed program.
 
 ---
 
@@ -284,6 +261,83 @@ Here’s an example of compiling and running a Horizon Lang program:
 
 ---
 
+## HorizonTest
+
+HorizonTest is HorizonLang's built-in test runner for Python and C++. A test file contains
+only top-level helper functions and native test declarations. The runner discovers tests
+in that single file and runs them in source order.
+
+```horizon
+test "Addition works" {
+    assertEqual(add(2, 3), 5);
+    assertTrue(5 > 2);
+    assertFalse(5 < 2);
+}
+
+fx add(int left, int right) {
+    return left + right;
+}
+```
+
+| Assertion | Accepted operands |
+| --- | --- |
+| `assertEqual(actual, expected)` | Two values of the same type, either `int`, `string`, or `bool`. |
+| `assertTrue(condition)` | One `bool`, expected to be `true`. |
+| `assertFalse(condition)` | One `bool`, expected to be `false`. |
+
+Each operand is evaluated once. In `assertEqual`, the actual operand is evaluated before
+the expected operand. Assertions are statements inside tests, including within nested
+control-flow blocks. Tests have independent local scopes and can call helpers declared
+later in the file. Duplicate test names appear with distinct ordinals.
+
+From the repository root, after the [clean build](#building-the-horizonlang-compiler):
+
+```bash
+./build/HorizonLang examples/HorizonTest.hl --test --target python
+./build/HorizonLang --test --target cpp examples/HorizonTest.hl
+./build/HorizonLang examples/HorizonTestFailure.hl --test --target cpp
+```
+
+The intentionally failing example exits with status `1` and prints:
+
+```text
+FAIL #1 'Wrong sum' (line 2, column 1): assertEqual: expected 6, actual 5
+PASS #2 'Still runs' (line 7, column 1)
+Total: 2, Passed: 1, Failed: 1
+```
+
+| Exit status | Meaning in test mode |
+| --- | --- |
+| `0` | A nonempty suite passed. |
+| `1` | The suite completed with at least one failed test. |
+| `2` | The suite was empty, or there was a usage, source, frontend, generation, compilation, or launch error, including termination of the runner by a signal. |
+
+A failed assertion ends its test immediately, even inside HorizonLang `try`/`catch`.
+Later tests still run after failed assertions and catchable runtime exceptions. Diagnostics
+use the test declaration's line and column. C++ and Python quote and escape report values,
+but some Unicode characters can render differently because C++ does not use Python's
+complete Unicode printability data. Runtime exception descriptions can also differ.
+
+HorizonLang currently targets Linux/POSIX execution, including WSL. Python execution
+requires `python3` on `PATH`. The C++ runner uses the compiler configured by CMake.
+Tests share a single process. HorizonTest has no process isolation, mocking, fixtures,
+coverage, or per-test timeouts. Fatal signals, hangs, and process termination cannot
+be recovered by the runner.
+
+### Run the CLI regression suite
+
+CMake registers the suite when it finds Python 3 and `BUILD_TESTING` is enabled (the
+default). The suite uses Python's standard library and needs both `python3` on `PATH`
+and the configured C++20 compiler to exercise the two backends. The ordinary compiler
+build can proceed without Python.
+
+```bash
+ctest --test-dir build --output-on-failure
+python3 tests/horizontest_cli.py ./build/HorizonLang -v
+```
+
+---
+
 ## Directory Structure
 
 - **`lexer/`**: Handles lexical analysis, breaking the input into tokens.
@@ -291,7 +345,8 @@ Here’s an example of compiling and running a Horizon Lang program:
 - **`ast/`**: AST structure and printing.
 - **`semantic/`**: Performs semantic analysis, ensuring type and scope correctness.
 - **`codegen/`**: Generates code for target backends (Python and C++).
-- **`examples/`**: Sample Horizon Lang programs.
+- **`examples/`**: Sample Horizon Lang programs and HorizonTest suites.
+- **`tests/`**: CLI integration tests for HorizonTest.
 - **`GRAMMARS.md`**: Language grammar documentation.
 - **`main.cpp`**: Entry point for the compiler.
 
