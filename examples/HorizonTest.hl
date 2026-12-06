@@ -1,0 +1,18 @@
+fx add(int left, int right) {
+    return left + right;
+}
+
+test "Addition works" {
+    assertEqual(add(2, 3), 5);
+}
+
+test "Boolean checks" {
+    assertTrue(add(2, 3) > 4);
+    assertFalse(add(2, 3) < 4);
+    assertEqual(true, not false);
+}
+
+test "Strings compare by value" {
+    string greeting = "Hello";
+    assertEqual(greeting, "Hello");
+}
