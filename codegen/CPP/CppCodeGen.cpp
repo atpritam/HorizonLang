@@ -80,6 +80,7 @@ std::string CppCodeGen::generate(std::shared_ptr<Program> program, Mode generati
     codeStream << "#include <cmath>\n";
     codeStream << "#include <stdexcept>\n";
     codeStream << "#include <algorithm>\n";
+    codeStream << "#include <tuple>\n";
     codeStream << "\n";
 
     if (mode == Mode::Tests) {
@@ -172,7 +173,9 @@ void CppCodeGen::generateTests(const std::shared_ptr<Program>& program) {
 
     // HorizonLang identifiers are ASCII. C++20 accepts lambda in identifiers.
     codeStream << R"CPP(#include <initializer_list>
+#include <limits>
 #include <string_view>
+#include <type_traits>
 
 namespace horizonλ {
 struct AssertionFailure {
@@ -184,6 +187,21 @@ int divide(int numerator, int denominator) {
         throw std::runtime_error("Division by zero");
     }
     return numerator / denominator;
+}
+
+int checkedInt(double value) {
+    if (!(value >= std::numeric_limits<int>::min() && value <= std::numeric_limits<int>::max()) ||
+        std::trunc(value) != value) {
+        throw std::range_error("Result is not representable as a HorizonLang int");
+    }
+    return static_cast<int>(value);
+}
+
+int integerPower(int base, int exponent) {
+    if (exponent < 0) {
+        throw std::domain_error("Integer power requires a nonnegative exponent");
+    }
+    return checkedInt(std::round(std::pow(base, exponent)));
 }
 
 std::string value(int number) {
@@ -260,8 +278,20 @@ std::string value(std::string_view text) {
 }
 
 template <typename T>
-void check(const char* assertion, const T& actual, const T& expected) {
-    if (actual != expected) {
+T snapshot(T value) {
+    return value;
+}
+
+// A vector<bool> element is a reference proxy, not a copy of the Boolean value.
+bool snapshot(std::vector<bool>::reference value) {
+    return value;
+}
+
+template <typename Operand, typename Actual, typename Expected>
+void check(const char* assertion, const Actual& actual, const Expected& expected) {
+    if constexpr (!std::is_same_v<Operand, Actual> || !std::is_same_v<Operand, Expected>) {
+        throw AssertionFailure{std::string(assertion) + ": operand does not match its HorizonLang type"};
+    } else if (actual != expected) {
         throw AssertionFailure{std::string(assertion) + ": expected " + value(expected) + ", actual " + value(actual)};
     }
 }
@@ -333,23 +363,21 @@ void CppCodeGen::generateAssertion(const FunctionCall& call) {
     codeStream << "{\n";
     ++indentLevel;
     indent();
-    codeStream << "const ";
-    generateType(type);
-    codeStream << " horizonλActual = ";
+    codeStream << "const auto horizonλActual = ::horizonλ::snapshot(";
     generateExpression(call.arguments[0]);
-    codeStream << ";\n";
+    codeStream << ");\n";
     indent();
-    codeStream << "const ";
-    generateType(type);
-    codeStream << " horizonλExpected = ";
+    codeStream << "const auto horizonλExpected = ::horizonλ::snapshot(";
     if (kind == Kind::Equal) {
         generateExpression(call.arguments[1]);
     } else {
         codeStream << (kind == Kind::True ? "true" : "false");
     }
-    codeStream << ";\n";
+    codeStream << ");\n";
     indent();
-    codeStream << "::horizonλ::check(\"" << name << "\", horizonλActual, horizonλExpected);\n";
+    codeStream << "::horizonλ::check<";
+    generateType(type);
+    codeStream << ">(\"" << name << "\", horizonλActual, horizonλExpected);\n";
     --indentLevel;
     indent();
     codeStream << "}\n";
@@ -599,57 +627,53 @@ void CppCodeGen::generateExpression(const ExprPtr& expr) {
         if (auto memberAccess = std::dynamic_pointer_cast<MemberAccess>(funcCall->callee)) {
             // Member functions
             if (memberAccess->memberName == "length") {
+                if (mode == Mode::Tests) codeStream << "::horizonλ::checkedInt(";
                 generateExpression(memberAccess->object);
                 codeStream << ".size()";
+                if (mode == Mode::Tests) codeStream << ")";
             } else if (memberAccess->memberName == "substring") {
-                // Generate object (string)
+                // Brace initialization evaluates the receiver and both bounds in order.
+                codeStream << "([](const auto& horizonλArgs) { "
+                              "const auto& [horizonλText, horizonλStart, horizonλEnd] = horizonλArgs; "
+                              "using horizonλSize = ::std::string::size_type; "
+                              "return horizonλText.substr(horizonλStart, "
+                              "static_cast<horizonλSize>(horizonλEnd) - static_cast<horizonλSize>(horizonλStart)); "
+                              "})(::std::tuple{::std::string(";
                 generateExpression(memberAccess->object);
-                codeStream << ".substr(";
-
-                // Generate start index
+                codeStream << "), ";
                 generateExpression(funcCall->arguments[0]);
                 codeStream << ", ";
-
-                // Generate length (end - start)
-                codeStream << "(";
-                generateExpression(funcCall->arguments[1]); // end index
-                codeStream << " - ";
-                generateExpression(funcCall->arguments[0]); // start index
-                codeStream << "))";
+                generateExpression(funcCall->arguments[1]);
+                codeStream << "})";
             } else if (memberAccess->memberName == "concat") {
                 generateExpression(memberAccess->object);
                 codeStream << " + ";
                 generateExpression(funcCall->arguments[0]);
             } else if (memberAccess->memberName == "toUpper" || memberAccess->memberName == "toLower") {
-                if (memberAccess->memberName == "toUpper") {
-                    // Convert string to uppercase using std::transform and std::toupper
-                    codeStream << "([&]() { std::string temp = ";
-                    generateExpression(memberAccess->object);
-                    codeStream << "; std::transform(temp.begin(), temp.end(), temp.begin(), [](unsigned char c) { return std::toupper(c); }); return temp; })()";
-                } else if (memberAccess->memberName == "toLower") {
-                    // Convert string to lowercase using std::transform and std::tolower
-                    codeStream << "([&]() { std::string temp = ";
-                    generateExpression(memberAccess->object);
-                    codeStream << "; std::transform(temp.begin(), temp.end(), temp.begin(), [](unsigned char c) { return std::tolower(c); }); return temp; })()";
-                }
+                codeStream << "([&]() { std::string horizonλText = ";
+                generateExpression(memberAccess->object);
+                const char* conversion = memberAccess->memberName == "toUpper" ? "toupper" : "tolower";
+                codeStream << "; std::transform(horizonλText.begin(), horizonλText.end(), horizonλText.begin(), "
+                              "[](unsigned char c) { return std::" << conversion
+                           << "(c); }); return horizonλText; })()";
             } else if (memberAccess->memberName == "sub") {
                 codeStream << "([&]() {\n";
-                codeStream << "    std::string temp = ";
-                generateExpression(memberAccess->object); // The original string
+                codeStream << "    std::string horizonλText = ";
+                generateExpression(memberAccess->object);
                 codeStream << ";\n";
-                codeStream << "    std::string oldVal = ";
-                generateExpression(funcCall->arguments[0]); // The old substring
+                codeStream << "    const std::string horizonλOld = ";
+                generateExpression(funcCall->arguments[0]);
                 codeStream << ";\n";
-                codeStream << "    std::string newVal = ";
-                generateExpression(funcCall->arguments[1]); // The new substring
+                codeStream << "    const std::string horizonλNew = ";
+                generateExpression(funcCall->arguments[1]);
                 codeStream << ";\n";
-                codeStream << "    size_t pos = 0;\n";
-                codeStream << "    while ((pos = temp.find(oldVal, pos)) != std::string::npos) {\n";
-                codeStream << "        temp.replace(pos, oldVal.length(), newVal);\n";
-                codeStream << "        pos += newVal.length(); // Advance past the new substring\n";
-                codeStream << "    }\n";
-                codeStream << "    return temp;\n";
-                codeStream << "})()";
+                codeStream << "    std::string::size_type horizonλPos = 0;\n"
+                              "    while ((horizonλPos = horizonλText.find(horizonλOld, horizonλPos)) != std::string::npos) {\n"
+                              "        horizonλText.replace(horizonλPos, horizonλOld.length(), horizonλNew);\n"
+                              "        horizonλPos += horizonλNew.length();\n"
+                              "    }\n"
+                              "    return horizonλText;\n"
+                              "})()";
             } else if (memberAccess->memberName == "append") {
                 generateExpression(memberAccess->object);
                 codeStream << ".push_back(";
@@ -674,7 +698,13 @@ void CppCodeGen::generateExpression(const ExprPtr& expr) {
                 codeStream << ".clear()";
             } else if (memberAccess->memberName == "power") {
                 // Generate code for power function
-                if (funcCall->arguments.size() == 1) {
+                if (funcCall->arguments.size() == 1 && mode == Mode::Tests) {
+                    codeStream << "([&]() { const auto horizonλBase = ";
+                    generateExpression(memberAccess->object);
+                    codeStream << "; const auto horizonλExponent = ";
+                    generateExpression(funcCall->arguments[0]);
+                    codeStream << "; return ::horizonλ::integerPower(horizonλBase, horizonλExponent); })()";
+                } else if (funcCall->arguments.size() == 1) {
                     codeStream << "std::pow(";
                     generateExpression(memberAccess->object); // base
                     codeStream << ", ";
@@ -695,9 +725,11 @@ void CppCodeGen::generateExpression(const ExprPtr& expr) {
                 codeStream << ")";
             } else if (memberAccess->memberName == "round") {
                 // std::round(x)
+                if (mode == Mode::Tests) codeStream << "::horizonλ::checkedInt(";
                 codeStream << "std::round(";
                 generateExpression(funcCall->arguments[0]);
                 codeStream << ")";
+                if (mode == Mode::Tests) codeStream << ")";
             } else if (memberAccess->memberName == "abs") {
                 // std::abs(x)
                 codeStream << "std::abs(";
@@ -715,9 +747,13 @@ void CppCodeGen::generateExpression(const ExprPtr& expr) {
                 codeStream << " % 2 == 0); })()";
             } else if (memberAccess->memberName == "toBinary") {
                 // Convert to binary and return as int
-                codeStream << "([&]() { std::string binary; int n = ";
-                generateExpression(memberAccess->object); // e.g., 'a'
-                codeStream << "; do { binary = std::to_string(n % 2) + binary; n /= 2; } while (n > 0); return static_cast<int>(std::stol(binary)); })()";
+                codeStream << "([&]() { std::string horizonλBits; int horizonλNumber = ";
+                generateExpression(memberAccess->object);
+                codeStream << "; do { horizonλBits = std::to_string(horizonλNumber % 2) + horizonλBits; "
+                              "horizonλNumber /= 2; } while (horizonλNumber > 0); "
+                           << (mode == Mode::Tests ? "return std::stoi(horizonλBits);"
+                                                   : "return static_cast<int>(std::stol(horizonλBits));")
+                           << " })()";
             } else {
                 // Other member functions
             }
@@ -726,9 +762,9 @@ void CppCodeGen::generateExpression(const ExprPtr& expr) {
 
             if (name == "input") {
                 // Generate standard C++ code for input
-                codeStream << "([&]() -> std::string { std::string tempInput; std::cout << ";
+                codeStream << "([&]() -> std::string { std::cout << ";
                 generateExpression(funcCall->arguments[0]);
-                codeStream << "; std::getline(std::cin, tempInput); return tempInput; })()";
+                codeStream << "; std::string horizonλInput; std::getline(std::cin, horizonλInput); return horizonλInput; })()";
             } else if (name == "INT") {
                 TypePtr argType = funcCall->arguments[0]->type;
                 if (argType->kind == Type::Kind::STRING) {

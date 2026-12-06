@@ -82,20 +82,14 @@ void SemanticAnalyzer::registerFunction(const std::shared_ptr<Function>& functio
         addError("Cannot declare function named 'Math' as it is reserved.");
         return;
     }
-    // Check for redeclaration
-    if (symbolTableStack.back().find(function->name) != symbolTableStack.back().end()) {
+    if (functionSignatures.contains(function->name)) {
         addError("Function redeclaration: " + function->name);
-    } else {
-        symbolTableStack.back()[function->name] = nullptr;
-        functionReturnTypes[function->name] = nullptr;
+        return;
+    }
 
-        // Store parameter types in functionSignatures
-        std::vector<TypePtr> paramTypes;
-        for (const auto& param : function->parameters) {
-            paramTypes.push_back(param.first);
-        }
-
-        functionSignatures[function->name] = paramTypes;
+    auto& paramTypes = functionSignatures[function->name];
+    for (const auto& param : function->parameters) {
+        paramTypes.push_back(param.first);
     }
 }
 
@@ -110,7 +104,11 @@ TypePtr SemanticAnalyzer::lookupVariable(const std::string& name) {
             return found->second;
         }
     }
-    addError("Undefined variable: " + name);
+    if (functionSignatures.contains(name)) {
+        addError("Function '" + name + "' cannot be used as a value. Call it with parentheses.");
+    } else {
+        addError("Undefined variable: " + name);
+    }
     return std::make_shared<Type>(Type::Kind::VOID);
 }
 
@@ -196,10 +194,10 @@ TypePtr SemanticAnalyzer::checkExpression(const std::shared_ptr<Expression>& exp
     }
 
     if (auto identifier = std::dynamic_pointer_cast<Identifier>(expr)) {
-        if (!isVariableInitialized(identifier->name)) {
+        TypePtr varType = lookupVariable(identifier->name);
+        if (varType->kind != Type::Kind::VOID && !isVariableInitialized(identifier->name)) {
             addError("Variable '" + identifier->name + "' used before initialization.");
         }
-        TypePtr varType = lookupVariable(identifier->name);
         identifier->type = varType; // Assign type to identifier
         return varType;
     }
@@ -327,7 +325,7 @@ void SemanticAnalyzer::checkVarDeclaration(const std::shared_ptr<VarDecl>& varDe
         addError("Cannot declare variable named 'Math' as it is reserved.");
         return;
     }
-    if (isVariableDeclared(varDecl->name)) {
+    if (isVariableDeclared(varDecl->name) || functionSignatures.contains(varDecl->name)) {
         addError("Variable redeclaration: " + varDecl->name);
         return;
     }
@@ -390,15 +388,15 @@ void SemanticAnalyzer::checkAssignment(const std::shared_ptr<Assignment>& assign
 }
 
 void SemanticAnalyzer::checkFunction(const std::shared_ptr<Function>& function) {
-    enterScope();
-    currentFunctionName = function->name;
-    currentFunctionReturnType = std::nullopt; // Return type will be inferred
-    hasReturnStatement = false;
-
     if (function->name == "Math") {
         addError("Cannot declare function named 'Math' as it is reserved.");
         return;
     }
+
+    enterScope();
+    currentFunctionName = function->name;
+    currentFunctionReturnType = std::nullopt; // Return type will be inferred
+    hasReturnStatement = false;
 
     // Check parameter types and names
     std::unordered_set<std::string> paramNames;
@@ -420,9 +418,7 @@ void SemanticAnalyzer::checkFunction(const std::shared_ptr<Function>& function) 
         currentFunctionReturnType = std::make_shared<Type>(Type::Kind::VOID);
     }
 
-    // Update functionReturnTypes and symbol table with the determined return type
     functionReturnTypes[function->name] = currentFunctionReturnType.value();
-    symbolTableStack.front()[function->name] = currentFunctionReturnType.value();
 
     currentFunctionReturnType = std::nullopt;
     currentFunctionName = "";
@@ -453,9 +449,8 @@ void SemanticAnalyzer::checkReturnStatement(const std::shared_ptr<Return>& retur
         // First return statement; set function return type
         currentFunctionReturnType = returnType;
 
-        // Update function return type in functionReturnTypes and symbol table
+        // Publish the return type for recursive calls.
         functionReturnTypes[currentFunctionName] = returnType;
-        symbolTableStack.front()[currentFunctionName] = returnType;
     } else {
         TypePtr expectedReturnType = currentFunctionReturnType.value();
 
@@ -546,15 +541,14 @@ TypePtr SemanticAnalyzer::checkFunctionCall(const std::shared_ptr<FunctionCall>&
             return std::make_shared<Type>(Type::Kind::FLOAT);
         }
 
-        if (!isVariableDeclared(identifier->name)) {
-            addError("Call to undeclared function: " + identifier->name);
+        if (isVariableDeclared(identifier->name)) {
+            addError("Variable '" + identifier->name + "' cannot be called as a function.");
             return std::make_shared<Type>(Type::Kind::VOID);
         }
 
-        // Retrieve function signature
         auto it = functionSignatures.find(identifier->name);
         if (it == functionSignatures.end()) {
-            addError("Function signature not found: " + identifier->name);
+            addError("Call to undeclared function: " + identifier->name);
             return std::make_shared<Type>(Type::Kind::VOID);
         }
 
@@ -732,28 +726,17 @@ TypePtr SemanticAnalyzer::checkFunctionCall(const std::shared_ptr<FunctionCall>&
         if (objectType->kind == Type::Kind::MATHOBJECT) {
             std::string methodName = memberAccess->memberName;
             if (methodName == "power") {
-                // 'power' requires exactly two numeric arguments
                 if (funcCall->arguments.size() != 2) {
                     addError("Method 'power' expects two numeric arguments.");
-                } else {
-                    TypePtr arg1Type = checkExpression(funcCall->arguments[0]);
-                    TypePtr arg2Type = checkExpression(funcCall->arguments[1]);
-                    if (!isNumericType(arg1Type) || !isNumericType(arg2Type)) {
-                        addError("Arguments to 'power' must be numeric.");
-                    }
-                }
-                // Determine return type based on argument types
-                if (funcCall->arguments.size() == 2) {
-                    TypePtr arg1Type = funcCall->arguments[0]->type;
-                    TypePtr arg2Type = funcCall->arguments[1]->type;
-                    if (arg1Type->kind == Type::Kind::INT && arg2Type->kind == Type::Kind::INT) {
-                        return std::make_shared<Type>(Type::Kind::INT);
-                    } else {
-                        return std::make_shared<Type>(Type::Kind::FLOAT);
-                    }
-                } else {
                     return std::make_shared<Type>(Type::Kind::VOID);
                 }
+                TypePtr baseType = checkExpression(funcCall->arguments[0]);
+                TypePtr exponentType = checkExpression(funcCall->arguments[1]);
+                if (!isNumericType(baseType) || !isNumericType(exponentType)) {
+                    addError("Arguments to 'power' must be numeric.");
+                }
+                // Both backends use floating-point power, even for two integer operands.
+                return std::make_shared<Type>(Type::Kind::FLOAT);
             }
             else if (methodName == "sqrt") {
                 // 'sqrt' requires exactly one numeric argument

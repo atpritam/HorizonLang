@@ -167,6 +167,123 @@ class HorizonTestCLI(unittest.TestCase):
             "Total: 0, Passed: 0, Failed: 0",
         ])
 
+    def test_math_power_cannot_be_used_as_integer_assertion_operand(self):
+        for expression in ("Math.power(2, -1), 0", "Math.power(2, 3), 8",
+                           "Math.power(2, -1), Math.power(3, -1)"):
+            path = self.source(f'test "Power calculation" {{ assertEqual({expression}); }}')
+            for target in TARGETS:
+                with self.subTest(expression=expression, target=target):
+                    result = self.run_suite(path, target, 2)
+                    self.assertIn("Semantic analysis failed", result.stderr)
+                    self.assertIn("requires two operands of the same type (int, string or bool)", result.stderr)
+                    self.assertEqual(result.stdout, "")
+
+    def test_bare_function_identifiers_are_rejected_in_value_expressions(self):
+        for helpers in (
+            "fx first() { return later + 1; } fx later() { return 1; }",
+            "fx later() { return 1; } fx first() { return later + 1; }",
+        ):
+            path = self.source(helpers + '\ntest "never launched" {}')
+            for target in TARGETS:
+                with self.subTest(helpers=helpers, target=target):
+                    result = self.run_suite(path, target, 2)
+                    self.assertIn("Function 'later' cannot be used as a value", result.stderr)
+                    self.assertEqual(result.stdout, "")
+
+    def test_expression_temporaries_do_not_shadow_source_bindings(self):
+        path = self.source("""
+            test "Uppercase conversion" {
+                string temp = "hello";
+                assertEqual(temp.toUpper(), "HELLO");
+            }
+            test "String replacement" {
+                string oldVal = "l";
+                string newVal = "x";
+                string temp = "HELLO";
+                assertEqual(temp.toLower().sub(oldVal, newVal), "hexxo");
+            }
+            test "Numeric conversion and input" {
+                int n = 3;
+                string tempInput = "Prompt ";
+                assertEqual(STR(n.toBinary()), "11");
+                assertEqual(input(tempInput), "reply");
+            }
+        """)
+        for target in TARGETS:
+            with self.subTest(target=target):
+                result = self.cli("--test", path, "--target", target, stdin="reply\n", status=0)
+                self.assertEqual(result.stderr, "")
+                self.assertEqual(result.stdout.splitlines(), [
+                    "PASS #1 'Uppercase conversion' (line 1, column 1)",
+                    "PASS #2 'String replacement' (line 5, column 1)",
+                    "Prompt PASS #3 'Numeric conversion and input' (line 11, column 1)",
+                    "Total: 3, Passed: 3, Failed: 0",
+                ])
+
+    def test_integer_and_boolean_builtin_assertion_values(self):
+        path = self.source("""
+            test "builtins" {
+                string text = "four";
+                list<bool> flags = [true, false];
+                int base = 2;
+                assertEqual(text.length(), 4);
+                assertEqual(flags.length(), 2);
+                assertTrue(flags[0]);
+                assertEqual(flags[1], false);
+                assertEqual(Math.round(3.7), 4);
+                assertEqual(base.power(3), 8);
+                assertTrue(Math.power(2, -1) > 0.0);
+            }
+            test "fractional member power" {
+                int base = 2;
+                assertEqual(base.power(-1), 0);
+            }
+            test "two fractional values" {
+                int base = 2;
+                assertEqual(base.power(-1), base.power(-1));
+            }
+            test "still runs" {}
+        """)
+        for target in TARGETS:
+            with self.subTest(target=target):
+                result = self.run_suite(path, target, 1)
+                self.assertEqual(result.stderr, "")
+                lines = result.stdout.splitlines()
+                self.assertEqual(len(lines), 5, result.stdout)
+                self.assertEqual(lines[0], "PASS #1 'builtins' (line 1, column 1)")
+                self.assertTrue(lines[1].startswith("FAIL #2 'fractional member power' (line 13, column 1): "))
+                self.assertTrue(lines[2].startswith("FAIL #3 'two fractional values' (line 17, column 1): "))
+                self.assertEqual(lines[3:], [
+                    "PASS #4 'still runs' (line 21, column 1)",
+                    "Total: 4, Passed: 2, Failed: 2",
+                ])
+
+    def test_substring_receiver_and_bounds_are_evaluated_once_in_order(self):
+        path = self.source("""
+            fx text() { print("text"); return "abc"; }
+            fx start() { print("start"); return 0; }
+            fx finish() { print("finish"); return 2; }
+            test "substring" { assertEqual(text().substring(start(), finish()), "ab"); }
+        """)
+        self.compare_reports(path, 0, [
+            "text", "start", "finish",
+            "PASS #1 'substring' (line 4, column 1)",
+            "Total: 1, Passed: 1, Failed: 0",
+        ])
+
+    def test_ordinary_math_power_float_and_explicit_conversion(self):
+        path = self.source("""
+            float result = Math.power(2, -1);
+            int converted = INT(Math.power(2, 3));
+            if (result == 0.5 and converted == 8) { print("power OK"); }
+        """)
+        int_assignment = self.source("int result = Math.power(2, 3);", "integer-power.hl")
+        for target in TARGETS:
+            with self.subTest(target=target):
+                self.assertIn("power OK", self.cli(path, "--target", target, status=0).stdout)
+                result = self.cli(int_assignment, "--target", target, status=1)
+                self.assertIn("Type mismatch in variable initialization: result", result.stderr)
+
     def test_frontend_errors(self):
         cases = [
             ('test "bad" { assertEqual(1); }', "expects exactly two arguments"),
