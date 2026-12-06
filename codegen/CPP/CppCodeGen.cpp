@@ -1,9 +1,77 @@
 #include "CppCodeGen.h"
+#include <charconv>
 #include <fstream>
 #include <iostream>
-#include <unordered_map>
+#include <string_view>
 
-std::string CppCodeGen::generate(std::shared_ptr<Program> program) {
+namespace {
+void appendUtf8(std::string& value, unsigned codePoint) {
+    if (codePoint < 0x80) {
+        value += static_cast<char>(codePoint);
+        return;
+    }
+    const int continuationBytes = codePoint < 0x800 ? 1 : codePoint < 0x10000 ? 2 : 3;
+    const unsigned prefix = (0xffu << (7 - continuationBytes)) & 0xffu;
+    value += static_cast<char>(prefix | (codePoint >> (6 * continuationBytes)));
+    for (int shift = 6 * (continuationBytes - 1); shift >= 0; shift -= 6) {
+        value += static_cast<char>(0x80 | ((codePoint >> shift) & 0x3f));
+    }
+}
+
+// Match the Python test emitter's interpretation of common and numeric escapes.
+std::string decodeTestString(std::string_view source) {
+    constexpr std::string_view simpleEscapes = "\\'\"abfnrtv";
+    constexpr std::string_view simpleValues = "\\'\"\a\b\f\n\r\t\v";
+    std::string value;
+    for (std::size_t i = 0; i < source.size(); ++i) {
+        if (source[i] == '\\' && i + 1 < source.size()) {
+            const char escape = source[i + 1];
+            if (const auto simple = simpleEscapes.find(escape); simple != std::string_view::npos) {
+                value += simpleValues[simple];
+                ++i;
+                continue;
+            }
+
+            const bool octal = escape >= '0' && escape <= '7';
+            const std::size_t digits = octal ? 3 : escape == 'x' ? 2 : escape == 'u' ? 4 : escape == 'U' ? 8 : 0;
+            const auto number = source.substr(i + (octal ? 1 : 2), digits);
+            unsigned codePoint = 0;
+            const auto end = number.data() + number.size();
+            const auto parsed = std::from_chars(number.data(), end, codePoint, octal ? 8 : 16);
+            if (parsed.ec == std::errc{} && codePoint <= 0x10ffff &&
+                (octal || (number.size() == digits && parsed.ptr == end))) {
+                appendUtf8(value, codePoint);
+                i += (octal ? 0 : 1) + (parsed.ptr - number.data());
+                continue;
+            }
+        }
+        value += source[i];
+    }
+    return value;
+}
+
+void writeCppString(std::ostream& output, std::string_view value) {
+    output << "::std::string(\"";
+    for (const unsigned char byte : value) {
+        if (byte == '\\' || byte == '"') {
+            output << '\\' << static_cast<char>(byte);
+        } else if (byte < 0x20 || byte >= 0x7f) {
+            // A fixed-width octal escape cannot consume following characters.
+            output << '\\' << (byte >> 6) << ((byte >> 3) & 7) << (byte & 7);
+        } else {
+            output << static_cast<char>(byte);
+        }
+    }
+    output << "\", " << value.size() << ")";
+}
+}
+
+std::string CppCodeGen::generate(std::shared_ptr<Program> program, Mode generationMode) {
+    mode = generationMode;
+    codeStream.str("");
+    codeStream.clear();
+    indentLevel = 1;
+
     // Include necessary headers
     codeStream << "#include <iostream>\n";
     codeStream << "#include <string>\n";
@@ -13,6 +81,11 @@ std::string CppCodeGen::generate(std::shared_ptr<Program> program) {
     codeStream << "#include <stdexcept>\n";
     codeStream << "#include <algorithm>\n";
     codeStream << "\n";
+
+    if (mode == Mode::Tests) {
+        generateTests(program);
+        return codeStream.str();
+    }
 
     // Safe divide function
     codeStream << "int safe_divide(int numerator, int denominator) {\n";
@@ -25,19 +98,12 @@ std::string CppCodeGen::generate(std::shared_ptr<Program> program) {
     // Collect global variable declarations
     std::vector<std::shared_ptr<VarDecl>> globalVars;
     std::vector<StmtPtr> topLevelStatements;
-    std::unordered_map<std::string, std::string> functionRenames;
 
     // First pass: Collect information
     for (const auto& stmt : program->statements) {
         if (auto varDecl = std::dynamic_pointer_cast<VarDecl>(stmt)) {
             globalVars.push_back(varDecl);
-        } else if (auto funcDef = std::dynamic_pointer_cast<Function>(stmt)) {
-            // Rename main function if necessary
-            if (funcDef->name == "main") {
-                functionRenames["main"] = "hl_main";
-                funcDef->name = "hl_main";
-            }
-        } else {
+        } else if (!std::dynamic_pointer_cast<Function>(stmt)) {
             topLevelStatements.push_back(stmt);
         }
     }
@@ -94,6 +160,206 @@ std::string CppCodeGen::generate(std::shared_ptr<Program> program) {
     return codeStream.str();
 }
 
+void CppCodeGen::generateTests(const std::shared_ptr<Program>& program) {
+    std::vector<std::shared_ptr<TestDecl>> tests;
+    for (const auto& stmt : program->statements) {
+        if (auto test = std::dynamic_pointer_cast<TestDecl>(stmt)) {
+            tests.push_back(test);
+        } else if (!std::dynamic_pointer_cast<Function>(stmt)) {
+            throw std::runtime_error("C++ test mode requires only top-level helper functions and test declarations.");
+        }
+    }
+
+    // HorizonLang identifiers are ASCII. C++20 accepts lambda in identifiers.
+    codeStream << R"CPP(#include <initializer_list>
+#include <string_view>
+
+namespace horizonλ {
+struct AssertionFailure {
+    std::string message;
+};
+
+int divide(int numerator, int denominator) {
+    if (denominator == 0) {
+        throw std::runtime_error("Division by zero");
+    }
+    return numerator / denominator;
+}
+
+std::string value(int number) {
+    return std::to_string(number);
+}
+
+std::string value(bool condition) {
+    return condition ? "true" : "false";
+}
+
+bool needsEscape(unsigned codePoint) {
+    // Keep control and format characters, non-ASCII spaces, and private-use
+    // characters out of diagnostic lines without consulting the process locale.
+    constexpr unsigned ranges[][2] = {
+        {0x00, 0x1f}, {0x7f, 0xa0}, {0xad, 0xad}, {0x600, 0x605},
+        {0x61c, 0x61c}, {0x6dd, 0x6dd}, {0x70f, 0x70f}, {0x890, 0x891},
+        {0x8e2, 0x8e2}, {0x1680, 0x1680}, {0x180e, 0x180e}, {0x2000, 0x200f},
+        {0x2028, 0x202f}, {0x205f, 0x206f}, {0x3000, 0x3000}, {0xd800, 0xf8ff},
+        {0xfdd0, 0xfdef}, {0xfeff, 0xfeff}, {0xfff9, 0xfffb}, {0x110bd, 0x110bd},
+        {0x110cd, 0x110cd}, {0x13430, 0x1343f}, {0x1bca0, 0x1bca3},
+        {0x1d173, 0x1d17a}, {0xe0001, 0xe0001}, {0xe0020, 0xe007f},
+        {0xf0000, 0xffffd}, {0x100000, 0x10fffd},
+    };
+    if ((codePoint & 0xfffe) == 0xfffe) return true;
+    for (const auto& [first, last] : ranges) {
+        if (first <= codePoint && codePoint <= last) return true;
+    }
+    return false;
+}
+
+std::string value(std::string_view text) {
+    const char quote = text.find('\'') != text.npos && text.find('"') == text.npos ? '"' : '\'';
+    std::string result(1, quote);
+    constexpr char hex[] = "0123456789abcdef";
+
+    for (std::size_t i = 0; i < text.size();) {
+        const auto byte = static_cast<unsigned char>(text[i]);
+        unsigned codePoint = byte;
+        std::size_t width = 1;
+        if (byte >= 0xc2 && byte <= 0xf4) {
+            const std::size_t length = byte < 0xe0 ? 2 : byte < 0xf0 ? 3 : 4;
+            if (length <= text.size() - i) {
+                codePoint = byte & (0x7f >> length);
+                while (width < length) {
+                    const auto next = static_cast<unsigned char>(text[i + width]);
+                    if ((next & 0xc0) != 0x80) break;
+                    codePoint = (codePoint << 6) | (next & 0x3f);
+                    ++width;
+                }
+                if (width != length || codePoint > 0x10ffff ||
+                    (length == 3 && codePoint < 0x800) || (length == 4 && codePoint < 0x10000)) {
+                    width = 1;
+                    codePoint = byte;
+                }
+            }
+        }
+
+        if (byte == static_cast<unsigned char>(quote) || byte == '\\') {
+            result += '\\';
+            result += static_cast<char>(byte);
+        } else if (byte == '\n' || byte == '\r' || byte == '\t') {
+            result += byte == '\n' ? "\\n" : byte == '\r' ? "\\r" : "\\t";
+        } else if (needsEscape(codePoint) || (width == 1 && byte >= 0x80)) {
+            result += codePoint <= 0xff ? "\\x" : codePoint <= 0xffff ? "\\u" : "\\U";
+            for (int shift = codePoint <= 0xff ? 4 : codePoint <= 0xffff ? 12 : 28; shift >= 0; shift -= 4) {
+                result += hex[(codePoint >> shift) & 0xf];
+            }
+        } else {
+            result.append(text.substr(i, width));
+        }
+        i += width;
+    }
+    return result + quote;
+}
+
+template <typename T>
+void check(const char* assertion, const T& actual, const T& expected) {
+    if (actual != expected) {
+        throw AssertionFailure{std::string(assertion) + ": expected " + value(expected) + ", actual " + value(actual)};
+    }
+}
+
+struct Test {
+    std::size_t ordinal;
+    std::string name;
+    int line;
+    int column;
+    void (*body)();
+};
+
+int run(std::initializer_list<Test> tests) {
+    std::size_t failed = 0;
+    for (const auto& test : tests) {
+        const auto label = "#" + std::to_string(test.ordinal) + " " + value(test.name) +
+                           " (line " + std::to_string(test.line) + ", column " + std::to_string(test.column) + ")";
+        try {
+            test.body();
+            std::cout << "PASS " << label << '\n';
+        } catch (const AssertionFailure& error) {
+            ++failed;
+            std::cout << "FAIL " << label << ": " << error.message << '\n';
+        } catch (const std::exception& error) {
+            ++failed;
+            std::cout << "FAIL " << label << ": std::exception: " << value(std::string_view(error.what())) << '\n';
+        }
+    }
+    const auto total = tests.size();
+    std::cout << "Total: " << total << ", Passed: " << total - failed << ", Failed: " << failed << '\n';
+    if (total == 0) return 2;
+    return failed == 0 ? 0 : 1;
+}
+}
+)CPP";
+
+    indentLevel = 0;
+    for (const auto& stmt : program->statements) {
+        if (auto helper = std::dynamic_pointer_cast<Function>(stmt)) {
+            generateFunctionDefinition(helper);
+        }
+    }
+    for (const auto& test : tests) {
+        codeStream << "\nstatic void horizonλTest" << test->ordinal << "() {\n";
+        ++indentLevel;
+        for (const auto& stmt : test->body) {
+            generateStatement(stmt);
+        }
+        --indentLevel;
+        codeStream << "}\n";
+    }
+
+    codeStream << "\nint main() {\n    return ::horizonλ::run({\n";
+    for (const auto& test : tests) {
+        codeStream << "        {" << test->ordinal << ", ";
+        writeCppString(codeStream, test->displayName);
+        codeStream << ", " << test->line << ", " << test->column << ", horizonλTest" << test->ordinal << "},\n";
+    }
+    codeStream << "    });\n}\n";
+}
+
+void CppCodeGen::generateAssertion(const FunctionCall& call) {
+    using Kind = FunctionCall::AssertionKind;
+    const auto kind = call.assertionKind;
+    const char* name = kind == Kind::Equal ? "assertEqual" : kind == Kind::True ? "assertTrue" : "assertFalse";
+    const auto& type = call.arguments[0]->type;
+
+    indent();
+    codeStream << "{\n";
+    ++indentLevel;
+    indent();
+    codeStream << "const ";
+    generateType(type);
+    codeStream << " horizonλActual = ";
+    generateExpression(call.arguments[0]);
+    codeStream << ";\n";
+    indent();
+    codeStream << "const ";
+    generateType(type);
+    codeStream << " horizonλExpected = ";
+    if (kind == Kind::Equal) {
+        generateExpression(call.arguments[1]);
+    } else {
+        codeStream << (kind == Kind::True ? "true" : "false");
+    }
+    codeStream << ";\n";
+    indent();
+    codeStream << "::horizonλ::check(\"" << name << "\", horizonλActual, horizonλExpected);\n";
+    --indentLevel;
+    indent();
+    codeStream << "}\n";
+}
+
+std::string CppCodeGen::emittedName(const std::string& name) const {
+    if (name == "main") return mode == Mode::Tests ? "horizonλMain" : "hl_main";
+    return name;
+}
+
 void CppCodeGen::generateFunctionDefinition(const std::shared_ptr<Function>& funcDef) {
     codeStream << "\n";
     TypePtr returnType = funcDef->returnType;
@@ -101,7 +367,7 @@ void CppCodeGen::generateFunctionDefinition(const std::shared_ptr<Function>& fun
         returnType = inferFunctionReturnType(funcDef);
     }
     generateType(returnType);
-    codeStream << " " << funcDef->name << "(";
+    codeStream << " " << emittedName(funcDef->name) << "(";
     for (size_t i = 0; i < funcDef->parameters.size(); ++i) {
         generateType(funcDef->parameters[i].first);
         codeStream << " " << funcDef->parameters[i].second;
@@ -120,6 +386,13 @@ void CppCodeGen::generateFunctionDefinition(const std::shared_ptr<Function>& fun
 
 void CppCodeGen::generateStatement(const StmtPtr& stmt) {
     if (auto exprStmt = std::dynamic_pointer_cast<ExpressionStatement>(stmt)) {
+        if (mode == Mode::Tests) {
+            if (auto call = std::dynamic_pointer_cast<FunctionCall>(exprStmt->expression);
+                call && call->assertionKind != FunctionCall::AssertionKind::None) {
+                generateAssertion(*call);
+                return;
+            }
+        }
         indent();
         generateExpression(exprStmt->expression);
         codeStream << ";\n";
@@ -194,39 +467,43 @@ void CppCodeGen::generateStatement(const StmtPtr& stmt) {
         indent();
         codeStream << "}\n";
     } else if (auto forStmt = std::dynamic_pointer_cast<For>(stmt)) {
+        const char* start = mode == Mode::Tests ? "horizonλStart" : "__start";
+        const char* end = mode == Mode::Tests ? "horizonλEnd" : "__end";
+        const char* step = mode == Mode::Tests ? "horizonλStep" : "__step";
         indent();
         codeStream << "{\n";
         indentLevel++;
 
         // Initialize start, end, and step
         indent();
-        codeStream << "int __start = ";
+        codeStream << "int " << start << " = ";
         generateExpression(forStmt->start);
         codeStream << ";\n";
 
         indent();
-        codeStream << "int __end = ";
+        codeStream << "int " << end << " = ";
         generateExpression(forStmt->end);
         codeStream << ";\n";
 
         indent();
-        codeStream << "int __step = ";
+        codeStream << "int " << step << " = ";
         if (forStmt->step) {
-            codeStream << "(__start > __end ? -(";
+            codeStream << "(" << start << " > " << end << " ? -(";
             generateExpression(forStmt->step);
             codeStream << ") : (";
             generateExpression(forStmt->step);
             codeStream << "));\n";
             indent();
-            codeStream << "if (__step == 0) throw std::runtime_error(\"For loop step cannot be zero.\");\n";
+            codeStream << "if (" << step << " == 0) throw std::runtime_error(\"For loop step cannot be zero.\");\n";
         } else {
-            codeStream << "(__start < __end ? 1 : -1);\n";  // Default to 1 or -1 based on start and end
+            codeStream << "(" << start << " < " << end << " ? 1 : -1);\n";
         }
 
         indent();
-        codeStream << "for (int " << forStmt->iterator << " = __start; "
-                   << "(__step > 0 ? " << forStmt->iterator << " < __end : " << forStmt->iterator << " > __end); "
-                   << forStmt->iterator << " += __step) {\n";
+        codeStream << "for (int " << forStmt->iterator << " = " << start << "; "
+                   << "(" << step << " > 0 ? " << forStmt->iterator << " < " << end << " : "
+                   << forStmt->iterator << " > " << end << "); "
+                   << forStmt->iterator << " += " << step << ") {\n";
         indentLevel++;
         for (const auto& s : forStmt->body) {
             generateStatement(s);
@@ -284,7 +561,11 @@ void CppCodeGen::generateExpression(const ExprPtr& expr) {
             if (strValue.size() >= 2 && strValue.front() == '"' && strValue.back() == '"') {
                 strValue = strValue.substr(1, strValue.size() - 2);
             }
-            codeStream << "\"" << strValue << "\"";
+            if (mode == Mode::Tests) {
+                writeCppString(codeStream, decodeTestString(strValue));
+            } else {
+                codeStream << "\"" << strValue << "\"";
+            }
         } else if (std::holds_alternative<bool>(literal->value)) {
             codeStream << (std::get<bool>(literal->value) ? "true" : "false");
         } else if (std::holds_alternative<std::vector<ExprPtr>>(literal->value)) {
@@ -299,15 +580,10 @@ void CppCodeGen::generateExpression(const ExprPtr& expr) {
             codeStream << "}";
         }
     } else if (auto ident = std::dynamic_pointer_cast<Identifier>(expr)) {
-        // Adjust function names if necessary
-        std::string name = ident->name;
-        if (name == "main") {
-            name = "hl_main";
-        }
-        codeStream << name;
+        codeStream << (mode == Mode::Tests ? ident->name : emittedName(ident->name));
     } else if (auto binaryOp = std::dynamic_pointer_cast<BinaryOp>(expr)) {
         if (binaryOp->op == BinaryOp::Operator::DIV) {
-            codeStream << "safe_divide(";
+            codeStream << (mode == Mode::Tests ? "::horizonλ::divide(" : "safe_divide(");
             generateExpression(binaryOp->left);
             codeStream << ", ";
             generateExpression(binaryOp->right);
@@ -446,10 +722,7 @@ void CppCodeGen::generateExpression(const ExprPtr& expr) {
                 // Other member functions
             }
         } else if (auto ident = std::dynamic_pointer_cast<Identifier>(funcCall->callee)) {
-            std::string name = ident->name;
-            if (name == "main") {
-                name = "hl_main";
-            }
+            const auto name = emittedName(ident->name);
 
             if (name == "input") {
                 // Generate standard C++ code for input
