@@ -95,6 +95,7 @@ std::vector<Token> Lexer::tokenize() {
                 break;
             case '"': tokens.push_back(handleString()); break;
             default:
+                errorFound = true;
                 std::cerr << "Error at line " << line << ", column " << (column - 1)
                           << ": Unexpected character '" << c << "'." << std::endl;
                 break;
@@ -169,19 +170,19 @@ void Lexer::skipSingleLineComment() {
 }
 
 void Lexer::skipMultiLineComment() {
+    const int startLine = line;
+    const int startColumn = tokenColumn;
     while (!isAtEnd()) {
         if (peek() == '@' && peekNext() == '/') {
             advance(); // Consume '@'
             advance(); // Consume '/'
-            break;
-        } else {
-            if (peek() == '\n') {
-                line++;
-                column = 1;
-            }
-            advance();
+            return;
         }
+        advance();
     }
+    errorFound = true;
+    std::cerr << "Error at line " << startLine << ", column " << startColumn
+              << ": Unterminated multiline comment." << std::endl;
 }
 
 Token Lexer::handleNumber() {
@@ -208,6 +209,7 @@ Token Lexer::handleString() {
     }
 
     if (isAtEnd()) {
+        errorFound = true;
         std::cerr << "Error at line " << line << ", column " << column
                   << ": Unterminated string." << std::endl;
         return makeToken(TokenType::INVALID); // Unterminated string

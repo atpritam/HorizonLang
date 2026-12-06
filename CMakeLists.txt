@@ -20,4 +20,17 @@ add_executable(HorizonLang main.cpp
         codegen/CPP/CppCodeGen.h
         codegen/CPP/CppCodeGen.cpp
 )
-add_executable(output_executable output.cpp)
+target_compile_definitions(HorizonLang PRIVATE HORIZON_CXX_COMPILER="${CMAKE_CXX_COMPILER}")
+
+include(CTest)
+if(BUILD_TESTING)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME HorizonTest.CLI
+                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/horizontest_cli.py"
+                         "$<TARGET_FILE:HorizonLang>")
+        set_tests_properties(HorizonTest.CLI PROPERTIES TIMEOUT 300)
+    else()
+        message(STATUS "Python 3 was not found. The HorizonTest CLI regression suite will not be registered.")
+    endif()
+endif()
