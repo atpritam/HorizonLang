@@ -70,6 +70,13 @@ namespace ASTPrinter {
             for (const auto& stmt : program->statements) {
                 printAST(stmt, indent + 1);
             }
+        } else if (auto test = std::dynamic_pointer_cast<TestDecl>(node)) {
+            printIndent(indent);
+            std::cout << "Test #" << test->ordinal << ": \"" << test->displayName
+                      << "\" (line " << test->line << ", column " << test->column << ")" << std::endl;
+            for (const auto& stmt : test->body) {
+                printAST(stmt, indent + 1);
+            }
         } else if (auto func = std::dynamic_pointer_cast<Function>(node)) {
             printIndent(indent);
             std::cout << "Function: " << func->name << std::endl;
@@ -178,7 +185,12 @@ namespace ASTPrinter {
             printAST(exprStmt->expression, indent + 1);
         } else if (auto funcCall = std::dynamic_pointer_cast<FunctionCall>(node)) {
             printIndent(indent);
-            std::cout << "Function Call";
+            switch (funcCall->assertionKind) {
+                case FunctionCall::AssertionKind::None: std::cout << "Function Call"; break;
+                case FunctionCall::AssertionKind::Equal: std::cout << "Assertion: assertEqual"; break;
+                case FunctionCall::AssertionKind::True: std::cout << "Assertion: assertTrue"; break;
+                case FunctionCall::AssertionKind::False: std::cout << "Assertion: assertFalse"; break;
+            }
             if (funcCall->type) {
                 std::cout << " (type: " << typeToString(funcCall->type) << ")";
             }

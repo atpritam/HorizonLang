@@ -19,11 +19,48 @@ The grammar specification is presented using Extended Backus-Naur Form (EBNF) an
 #### **Program Structure**
 
 ```ebnf
-Program             ::= { FunctionDeclaration | VariableDeclaration | Statement }                     
+Program             ::= { FunctionDeclaration | TestDeclaration | VariableDeclaration | Statement }
 ```
 
-- A HorizonLang program consists of zero or more declarations.
-- Declarations can be function declarations, variable declarations, or statements.
+- A HorizonLang source file consists of zero or more top-level declarations or statements.
+
+---
+
+#### **Test Declarations**
+
+```ebnf
+TestDeclaration     ::= 'test' STRING_LITERAL '{' Block '}'
+
+AssertionStatement  ::= 'assertEqual' '(' Expression ',' Expression ')' ';'
+                      | 'assertTrue'  '(' Expression ')' ';'
+                      | 'assertFalse' '(' Expression ')' ';'
+```
+
+`test` is contextual. The parser recognizes a test declaration at the top level when
+`test` is followed by a string literal. Ordinary declarations and expressions can
+still use `test` as an identifier.
+
+**Semantic constraints**
+
+- Test mode accepts a single file containing only top-level helper functions and test
+  declarations. Nested test declarations are invalid. Function declarations and
+  `return` statements are invalid inside test bodies, including within nested blocks.
+- Each test has an independent local scope. Test bodies can call top-level helpers,
+  including helpers declared later in the file. A helper that calls another helper
+  needs its callee's return type to have been inferred, so declare the callee first.
+- Helpers that return values must return on every path. The compiler checks both
+  branches of conditionals and both arms of `try`/`catch`, and treats loops as
+  potentially falling through. A test helper returning a list must return a list
+  whose element type can be inferred. List literals in a suite need compatible
+  element types.
+- Assertion statements use the normal function-call syntax. Within a test body,
+  the three assertion names are recognized as built-ins when called as direct
+  statements, including in nested control-flow blocks. Calls to these built-ins
+  cannot be used as expressions that produce a value.
+- `assertEqual` takes exactly two operands of the same type (`int`, `string`, or
+  `bool`). Its first operand is the actual value, and its second is the expected
+  value. `assertTrue` and `assertFalse` each take exactly one `bool`.
+- Outside test bodies, calls using assertion names retain ordinary function resolution.
 
 ---
 
@@ -63,6 +100,13 @@ Type                ::= BaseType | ListType
 
 - Variables can be declared as constants using the `const` keyword.
 - Types must be explicitly specified.
+- A variable must be initialized before it is read, including within its own
+  initializer. A constant list cannot be modified through an indexed assignment
+  or a mutating method, including through a nested element. Reading it as a list
+  value yields a copy.
+- A loop iterator or catch variable must use a name distinct from enclosing
+  variable and function bindings. Loop bounds are evaluated before the iterator
+  enters scope.
 
 **Example:**
 
@@ -462,6 +506,8 @@ MathMethodName       ::= 'sqrt'
 
 - Mathematical functions are accessed via the `Math` object.
 - Supports square root, power, rounding, and absolute value operations.
+- `Math.power(base, exponent)` returns a `float`, including when both arguments are
+  integers. An integer assignment requires an explicit `INT(...)` conversion.
 
 **Examples:**
 

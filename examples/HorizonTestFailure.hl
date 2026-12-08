@@ -1,0 +1,9 @@
+@ This suite intentionally exits with status 1.
+test "Wrong sum" {
+    assertEqual(2 + 3, 6);
+    print("This line is skipped.");
+}
+
+test "Still runs" {
+    assertFalse(2 > 3);
+}

@@ -8,6 +8,7 @@ class Lexer {
 public:
     explicit Lexer(std::string source);
     std::vector<Token> tokenize();
+    bool hadError() const { return errorFound; }
 
 private:
     std::string source;
@@ -16,6 +17,7 @@ private:
     int line = 1;
     int column = 1;
     int tokenColumn = 1;
+    bool errorFound = false;
 
     static std::unordered_map<std::string, TokenType> keywords;
 

@@ -9,7 +9,11 @@
 #include <set>
 
 class PythonCodeGen {
+public:
+    enum class Mode { Program, Tests };
+
 private:
+    Mode mode = Mode::Program;
     std::stringstream output;
     int indentLevel = 0;
     std::string currentIndent;
@@ -28,6 +32,9 @@ private:
     // Code generation methods
     void generateExpression(const ExprPtr& expr);
     void generateStatement(const StmtPtr& stmt);
+    void generateBlock(const std::vector<StmtPtr>& body);
+    void generateTests(const std::shared_ptr<Program>& program);
+    void generateAssertion(const FunctionCall& call);
     void generateFunction(const std::shared_ptr<Function>& func);
     void generateVarDecl(const std::shared_ptr<VarDecl>& varDecl);
     void generateAssignment(const std::shared_ptr<Assignment>& assign);
@@ -66,7 +73,7 @@ public:
     PythonCodeGen() = default;
 
     // Main generation method
-    std::string generate(const std::shared_ptr<Program>& program);
+    std::string generate(const std::shared_ptr<Program>& program, Mode generationMode = Mode::Program);
 
 
     void writeToFile(const std::string& filename, const std::string& code);
